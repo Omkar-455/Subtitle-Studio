@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Subtitle Studio</title><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-mark">S</span><div><strong>Subtitle Studio</strong><small>LOCAL WORKSPACE</small></div></div>
+    <nav>
+      <a class="active" id="navNew" href="#workspace">＋ New project</a>
+      <a id="navProjects" href="#projects">◫ Recent Projects</a>
+      <a id="navEditor" href="#editorPanel">▤ Editor</a>
+    </nav>
+    <div class="side-note"><span class="dot"></span> Processing stays on this device</div>
+  </aside>
+  <main id="workspace" class="main">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow" id="topEyebrow">LOCAL TRANSCRIPTION WORKSPACE</p>
+        <h1 id="topTitle">Generate subtitles</h1>
+        <p class="subhead" id="topSubhead">Marathi, Hindi, English, and Hinglish subtitles with mixed-script terminology &amp; model comparison.</p>
+      </div>
+      <div class="local-pill"><span class="dot"></span> <span id="gpuStatusPill">Local GPU</span></div>
+    </header>
+
+    <section id="projectsView" class="panel projects-panel hidden">
+      <div class="panel-heading">
+        <div>
+          <h2>Recent Projects</h2>
+          <p>Open, rename, or delete saved local subtitle projects.</p>
+        </div>
+        <button id="projectsNewBtn" type="button" class="primary small">＋ New Project</button>
+      </div>
+      <div class="projects-toolbar">
+        <input id="projectSearch" type="text" placeholder="Search by project name, media filename, or language…" aria-label="Search projects">
+      </div>
+      <div id="projectsWarning" class="warning-banner hidden"></div>
+      <div id="projectsEmpty" class="empty-state hidden">
+        <strong>No projects yet</strong>
+        <p>Create your first subtitle project to get started.</p>
+        <button id="emptyNewBtn" type="button" class="primary small">New Project</button>
+      </div>
+      <div id="projectsTableWrap" class="editor-table-wrap projects-table-wrap hidden">
+        <table>
+          <thead>
+            <tr>
+              <th>PROJECT NAME</th>
+              <th>MEDIA FILENAME</th>
+              <th>LANGUAGE</th>
+              <th>DURATION</th>
+              <th>STATUS</th>
+              <th>LAST MODIFIED</th>
+              <th>ACTIONS</th>
+            </tr>
+          </thead>
+          <tbody id="projectsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="setupSection" class="setup-grid">
+      <div class="panel upload-panel">
+        <div class="panel-heading"><div><h2>Source file &amp; settings</h2><p>Upload video or audio and configure ASR + script output.</p></div><span class="step">01</span></div>
+        <label class="dropzone" id="dropzone" for="fileInput">
+          <input id="fileInput" type="file" accept="video/*,audio/*,.mkv,.mov,.flac,.m4a,.ogg">
+          <span class="upload-icon">↑</span>
+          <strong id="fileLabel">Drop a file here or <u>browse</u></strong>
+          <small>MP4, MOV, MKV, WEBM, MP3, WAV, M4A, FLAC</small>
+        </label>
+
+        <div class="settings-grid">
+          <div class="settings-field">
+            <label for="language">Spoken language</label>
+            <select id="language">
+              <option value="auto">Auto detect (code-switching)</option>
+              <option value="marathi">Marathi</option>
+              <option value="hindi">Hindi</option>
+              <option value="english">English</option>
+              <option value="hinglish">Hinglish</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label for="scriptMode">Script output mode</label>
+            <select id="scriptMode">
+              <option value="marathi_native">Marathi Native (Devanagari + Roman English)</option>
+              <option value="hindi_native">Hindi Native (Devanagari + Roman English)</option>
+              <option value="roman_hinglish">Roman Hinglish (Roman + English preserved)</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label for="engine">ASR engine / mode</label>
+            <select id="engine">
+              <option value="compare">AI4Bharat + Whisper (Compare &amp; Merge)</option>
+              <option value="whisper">Whisper Large-v3 (GPU)</option>
+              <option value="indic_conformer">AI4Bharat IndicConformer (MR/HI)</option>
+              <option value="hinglish_ct2">Whisper-Hindi2Hinglish (CT2)</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label for="maxWords">Max words / subtitle</label>
+            <select id="maxWords">
+              <option value="3">3 words</option>
+              <option value="4" selected>4 words (ideal)</option>
+              <option value="5">5 words (max)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-field vocab-field">
+          <label for="projectName">Project name (optional — defaults to media filename)</label>
+          <input id="projectName" type="text" placeholder="e.g. Clinic Skincare Reel 2">
+        </div>
+
+        <div class="settings-field vocab-field">
+          <label for="customVocab">Custom video vocabulary (comma-separated English terms)</label>
+          <input id="customVocab" type="text" placeholder="e.g. HydraFacial, glutathione, microneedling, omega-3 fatty acid">
+        </div>
+
+        <details class="advanced-settings">
+          <summary>Decoding, terminology dictionary &amp; cleanup options</summary>
+          <div class="settings-grid compact">
+            <div class="settings-field">
+              <label for="computeType">Compute precision</label>
+              <select id="computeType">
+                <option value="int8_float16">int8_float16 (4GB VRAM safe)</option>
+                <option value="float16">float16 (high VRAM)</option>
+                <option value="int8">int8 (low VRAM / CPU)</option>
+              </select>
+            </div>
+            <div class="settings-field">
+              <label for="beamSize">Beam size</label>
+              <select id="beamSize">
+                <option value="1">1 (greedy / fast)</option>
+                <option value="3">3 (balanced)</option>
+                <option value="5" selected>5 (accuracy default)</option>
+              </select>
+            </div>
+            <label class="checkbox-field"><input id="preserveTerminology" type="checkbox" checked> Preserve English terms in Roman script</label>
+            <label class="checkbox-field"><input id="vadFilter" type="checkbox" checked> Gentle VAD pause detection</label>
+            <label class="checkbox-field"><input id="useCorrection" type="checkbox"> Conservative spelling cleanup (no rewriting)</label>
+          </div>
+          <div class="dict-editor">
+            <div class="dict-head">
+              <small>EXTENSIBLE TERMINOLOGY DICTIONARY (<span id="dictCount">0</span> terms)</small>
+              <button type="button" id="toggleDictBtn" class="secondary small">Edit dictionary</button>
+            </div>
+            <div id="dictEditorBody" class="hidden">
+              <div class="dict-add-row">
+                <input id="dictRomanInput" type="text" placeholder="Roman term (e.g. HydraFacial)">
+                <input id="dictVariantsInput" type="text" placeholder="Devanagari variants (comma-separated)">
+                <button type="button" id="addDictBtn" class="secondary small">Add / Save</button>
+              </div>
+              <div id="dictList" class="dict-list"></div>
+            </div>
+          </div>
+        </details>
+
+        <button id="generateBtn" class="primary" disabled>Generate subtitles <span>→</span></button>
+        <p class="microcopy" id="engineHint">AI4Bharat + Whisper Comparison · Mixed-Script Terminology · Local Processing</p>
+      </div>
+
+      <div class="panel info-panel">
+        <div class="panel-heading"><div><h2>Processing pipeline</h2><p>Dual-candidate accuracy &amp; word-timed cues.</p></div><span class="step">02</span></div>
+        <div class="pipeline">
+          <div class="pipeline-item"><span class="pipeline-icon">◉</span><div><strong>Audio extraction &amp; cache</strong><small>FFmpeg prepares cached 16kHz mono PCM audio.</small></div><span class="state">READY</span></div>
+          <div class="pipeline-item"><span class="pipeline-icon">◎</span><div><strong>Dual-candidate ASR</strong><small>AI4Bharat (Marathi/Hindi) + Whisper (English/punctuation) compared without overwriting raw outputs.</small></div><span class="state" id="deviceBadge">LOCAL GPU</span></div>
+          <div class="pipeline-item"><span class="pipeline-icon">⌁</span><div><strong>Mixed-script &amp; word timing</strong><small>Terminology preserved in Roman script; disagreements flagged for review.</small></div><span class="state">4 WORDS</span></div>
+          <div class="pipeline-item"><span class="pipeline-icon">▤</span><div><strong>Review, preview &amp; export</strong><small>Inspect raw transcripts, edit cues, and export SRT, VTT, ASS or JSON.</small></div><span class="state">READY</span></div>
+        </div>
+        <div class="notice">
+          <strong>Accuracy &amp; terminology note</strong>
+          <p id="engineNotice">Comparison mode preserves both AI4Bharat and Whisper raw transcripts, highlights disagreements, and applies deterministic mixed-script normalization only to verified English terminology.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="progressPanel" class="panel progress-panel hidden">
+      <div class="panel-heading">
+        <div><h2 id="progressTitle">Transcribing</h2><p id="progressMessage">Preparing your file…</p></div>
+        <strong id="progressPercent">0%</strong>
+      </div>
+      <div class="progress-track"><div id="progressBar"></div></div>
+    </section>
+
+    <section id="editorPanel" class="panel editor-panel hidden">
+      <div class="panel-heading">
+        <div>
+          <div class="editor-title-row">
+            <h2 id="editorProjectTitle">Subtitle editor &amp; preview</h2>
+            <span id="saveStatus" class="save-badge saved">Saved</span>
+          </div>
+          <p id="resultMeta">Review cues, inspect model comparison, or edit text.</p>
+        </div>
+        <div class="export-actions">
+          <button id="backToProjectsBtn" type="button" class="secondary small">← Recent Projects</button>
+          <select id="liveCandidate" aria-label="Transcript candidate">
+            <option value="merged">Merged Mixed-Script</option>
+            <option value="indic_conformer">AI4Bharat</option>
+            <option value="hinglish_ct2">Hinglish-CT2</option>
+            <option value="whisper">Whisper</option>
+          </select>
+          <select id="liveScriptMode" aria-label="Script mode">
+            <option value="marathi_native">Marathi Native</option>
+            <option value="hindi_native">Hindi Native</option>
+            <option value="roman_hinglish">Roman Hinglish</option>
+          </select>
+          <select id="liveMaxWords" aria-label="Words per cue">
+            <option value="3">3w</option>
+            <option value="4">4w</option>
+            <option value="5">5w</option>
+          </select>
+          <button id="resegmentBtn" class="secondary small" title="Apply candidate, script, and max words">Apply</button>
+          <select id="exportFormat"><option value="srt">SRT</option><option value="vtt">VTT</option><option value="ass">ASS</option><option value="json">JSON</option></select>
+          <button id="exportBtn" class="primary small">Export ↓</button>
+        </div>
+      </div>
+
+      <div id="projectWarningBanner" class="warning-banner hidden"></div>
+
+      <div id="mediaPreviewWrap" class="media-preview hidden">
+        <video id="videoPlayer" controls class="hidden"></video>
+        <audio id="audioPlayer" controls class="hidden"></audio>
+        <div id="liveCaption" class="live-caption">—</div>
+      </div>
+
+      <details class="comparison-box" id="comparisonBox">
+        <summary>Transcript comparison &amp; flagged disagreements (<span id="disagreeCount">0</span>)</summary>
+        <div class="compare-grid">
+          <div class="compare-card">
+            <small>WHISPER RAW TRANSCRIPT (UNALTERED)</small>
+            <p id="compareWhisperText">—</p>
+          </div>
+          <div class="compare-card">
+            <small id="compareSecondaryLabel">AI4BHARAT RAW TRANSCRIPT (UNALTERED)</small>
+            <p id="compareIndicText">—</p>
+          </div>
+          <div class="compare-card full">
+            <small id="finalCompareLabel">FINAL NORMALIZED TRANSCRIPT</small>
+            <p id="compareFinalText">—</p>
+          </div>
+        </div>
+        <div class="disagreement-wrap">
+          <small>HIGHLIGHTED MODEL DISAGREEMENTS &amp; UNCERTAIN SPANS (CLICK TO SEEK)</small>
+          <div id="disagreementList" class="disagreement-list"></div>
+        </div>
+        <div class="disagreement-wrap">
+          <small>MIXED-SCRIPT ENGLISH TERMINOLOGY NORMALIZATIONS</small>
+          <div id="termChangeList" class="term-change-list"></div>
+        </div>
+      </details>
+
+      <div class="editor-table-wrap">
+        <table>
+          <thead><tr><th>#</th><th>START</th><th>END</th><th>SUBTITLE TEXT</th></tr></thead>
+          <tbody id="segmentsBody"></tbody>
+        </table>
+      </div>
+      <div class="editor-footer">
+        <span id="segmentCount">0 subtitle cues</span>
+        <span>Click row number to seek · Edit timestamps or text directly</span>
+      </div>
+
+      <details class="diagnostics-box" id="diagnosticsBox">
+        <summary>Processing diagnostics &amp; alignment notes</summary>
+        <div class="diag-grid" id="diagGrid"></div>
+        <div class="raw-transcript">
+          <p id="alignmentNotes" class="align-notes"></p>
+        </div>
+      </details>
+    </section>
+
+    <div id="errorBox" class="error-box hidden"></div>
+    <footer>SUBTITLE STUDIO <span>·</span> LOCAL MVP 0.3</footer>
+  </main>
+</div>
+
+<div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="renameModalTitle">
+  <div class="modal-card">
+    <h3 id="renameModalTitle">Rename project</h3>
+    <p class="modal-desc">Update the display name without changing project files or ID.</p>
+    <input id="renameInput" type="text" maxlength="180" placeholder="Enter project name">
+    <div class="modal-actions">
+      <button id="renameCancelBtn" type="button" class="secondary small">Cancel</button>
+      <button id="renameConfirmBtn" type="button" class="primary small">Save name</button>
+    </div>
+  </div>
+</div>
+
+<div id="deleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+  <div class="modal-card">
+    <h3 id="deleteModalTitle">Delete project</h3>
+    <p class="modal-project-name" id="deleteProjectLabel"></p>
+    <p class="modal-desc">Are you sure you want to delete this project? All project files, generated subtitles and saved edits will be permanently deleted. This action cannot be undone.</p>
+    <div class="modal-actions">
+      <button id="deleteCancelBtn" type="button" class="secondary small">Cancel</button>
+      <button id="deleteConfirmBtn" type="button" class="danger small">Delete Project</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body></html>

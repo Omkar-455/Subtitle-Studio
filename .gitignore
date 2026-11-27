@@ -1,0 +1,26 @@
+# Python & virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Subtitle Studio managed projects, local DB, media & runtime caches
+projects/
+storage/uploads/
+storage/cache/
+storage/exports/
+storage/jobs/
+storage/*.db
+storage/*.db-wal
+storage/*.db-shm
+storage/settings.json
+
+# OS / IDE / temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+.vscode/
+.idea/
