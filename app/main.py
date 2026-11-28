@@ -62,6 +62,10 @@ try:
 except Exception:
     pass
 
+import ctranslate2
+import numpy as np
+import onnxruntime as ort
+import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -73,6 +77,7 @@ from app.config import (
     STATIC_DIR,
     STORAGE_DIR,
     SUPPORTED_LANGUAGES,
+    SUPPORTED_SCRIPT_MODES,
     UPLOADS_DIR,
     StudioSettings,
     load_settings,
@@ -81,9 +86,9 @@ from app.config import (
 )
 from app.models.base import WordTiming
 from app.models.indic_conformer import INDIC_CONFORMER_REPOS
-from app.models.registry import ENGINE_CATALOG, REGISTRY
-from app.services.alignment import validate_and_repair_word_timings
-from app.services.audio import cleanup_cache, extract_mono_wav
+from app.models.registry import ENGINE_CATALOG, REGISTRY, resolve_primary_engine_id
+from app.services.alignment import align_words_acoustically, unload_mms_aligner, validate_and_repair_word_timings
+from app.services.audio import cleanup_cache, enhance_audio_wav, extract_mono_wav
 from app.services.comparison import compare_and_merge_candidates
 from app.services.diagnostics import ProcessingDiagnostics, query_gpu_telemetry
 from app.services.exporter import make_ass, make_srt, make_vtt
@@ -102,20 +107,15 @@ from app.services.projects import (
     save_project_edits,
     save_project_transcription_result,
 )
+from app.services.punctuation import restore_punctuation_on_words, unload_punctuation_model
 from app.services.script_processor import apply_script_and_correction, resolve_script_mode
-from app.services.segmentation import SegmentationConfig, segment_words_into_cues
-from app.services.terminology import (
-    apply_mixed_script_normalization,
-    load_terminology,
-    parse_custom_vocab,
-    save_terminology,
-)
+from app.services.segmentation import SegmentationConfig, segment_words_into_cues_with_info
 
 JOBS_DIR = STORAGE_DIR / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 reconcile_projects()
 
-app = FastAPI(title="Subtitle Studio", version="0.3.0")
+app = FastAPI(title="Subtitle Studio", version="0.4.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Single-worker GPU executor prevents concurrent model runs from colliding on 4GB VRAM.
@@ -146,12 +146,6 @@ def _load_job(job_id: str) -> dict[str, Any]:
     raise HTTPException(404, "Job not found")
 
 
-def _cleanup_old_uploads(max_keep: int = 12) -> None:
-    files = sorted(UPLOADS_DIR.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in files[max_keep:]:
-        stale.unlink(missing_ok=True)
-
-
 class ExportRequest(BaseModel):
     segments: list[dict[str, Any]]
     format: str = "srt"
@@ -160,15 +154,9 @@ class ExportRequest(BaseModel):
 class ResegmentRequest(BaseModel):
     max_words_per_line: int = Field(default=4, ge=1, le=5)
     script_mode: str = "marathi_native"
-    source_candidate: str = "merged"  # "merged" | "indic_conformer" | "whisper" | "hinglish_ct2"
-    preserve_terminology: bool = True
-    custom_vocab: str = ""
-    use_correction: bool = False
+    source_candidate: str = "merged"  # "merged" | "indic_conformer" | "whisper" | "hinglish_apex" | "hinglish_ct2"
+    enable_punctuation: bool = True
     pause_threshold_sec: float = Field(default=0.30, ge=0.1, le=2.0)
-
-
-class TerminologyPayload(BaseModel):
-    entries: list[dict[str, Any]]
 
 
 class RenameProjectRequest(BaseModel):
@@ -193,9 +181,20 @@ def _deserialize_words(items: list[dict[str, Any]]) -> list[WordTiming]:
             text=str(w["text"]),
             probability=w.get("probability"),
             source=str(w.get("source", "asr")),
+            raw_start=w.get("raw_start"),
+            raw_end=w.get("raw_end"),
+            correction_reason=w.get("correction_reason"),
+            is_estimated=bool(w.get("is_estimated", False)),
         )
         for w in items
     ]
+
+
+def _word_audio_coverage(words: list[WordTiming], duration: float) -> float:
+    if not words or duration <= 0:
+        return 0.0
+    last_end = max(w.end for w in words)
+    return min(1.0, round(last_end / duration, 4))
 
 
 def _run_transcription_job(
@@ -208,11 +207,10 @@ def _run_transcription_job(
 ) -> None:
     job = _load_job(job_id)
     t_total_start = time.perf_counter()
-    vocab_list = parse_custom_vocab(settings.custom_vocab)
     run_comparison = settings.engine == "compare" or settings.compare_models
 
     diag = ProcessingDiagnostics(
-        engine="compare" if run_comparison else settings.engine,
+        engine=settings.engine,
         model_name=settings.whisper_model,
         compute_type=settings.compute_type,
         device=settings.device,
@@ -226,13 +224,46 @@ def _run_transcription_job(
         _save_job(job)
 
         t0 = time.perf_counter()
-        wav_path, audio_duration, cache_hit = extract_mono_wav(input_path, use_cache=True, cache_dir=cache_dir)
+        raw_wav_path, audio_duration, cache_hit = extract_mono_wav(input_path, use_cache=True, cache_dir=cache_dir)
         diag.audio_extract_sec = time.perf_counter() - t0
         diag.audio_duration_sec = audio_duration
         diag.audio_cache_hit = cache_hit
 
+        # Optional audio quality analysis + non-destructive enhancement
+        t_enh = time.perf_counter()
+        asr_wav_path, quality_report, enh_strategy = enhance_audio_wav(
+            raw_wav_path,
+            mode=settings.audio_enhancement,
+            cache_dir=cache_dir or raw_wav_path.parent,
+        )
+        diag.audio_enhance_sec = time.perf_counter() - t_enh
+        diag.audio_enhancement_applied = enh_strategy
+        diag.audio_quality = quality_report.to_dict()
+
         def on_progress(pct: float, msg: str) -> None:
             job.update(progress=int(round(pct)), message=msg)
+
+        # Auto language identification ONLY when user requested language == "auto"
+        resolved_spoken_language = language
+        auto_detected_lang: str | None = None
+        auto_detected_prob: float = 0.0
+        if language == "auto":
+            whi_probe = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
+            if hasattr(whi_probe, "detect_language"):
+                try:
+                    job.update(progress=12, message="Detecting spoken language")
+                    _save_job(job)
+                    dl, dp = whi_probe.detect_language(asr_wav_path)
+                    auto_detected_lang = dl
+                    auto_detected_prob = dp
+                    if dl == "mr" and dp >= 0.40:
+                        resolved_spoken_language = "marathi"
+                    elif dl in ("hi", "ur") and dp >= 0.40:
+                        resolved_spoken_language = "hindi"
+                    elif dl == "en" and dp >= 0.45:
+                        resolved_spoken_language = "english"
+                except Exception:
+                    pass
 
         indic_result = None
         hinglish_result = None
@@ -243,51 +274,17 @@ def _run_transcription_job(
         align_report = None
 
         if run_comparison:
-            # Dual-candidate workflow:
-            # - Marathi: Whisper Large-v3 (English/punctuation) + AI4Bharat IndicConformer (Marathi backbone)
-            # - Hindi/Hinglish: Whisper Large-v3 (HI Devanagari backbone) + Hinglish-Swift-CT2 (English loanword evidence)
-            whi_settings = settings.model_copy(update={"engine": "whisper"})
-            whi_eng = REGISTRY.get_engine(whi_settings)
-            job.update(progress=16, message="Loading Whisper Large-v3 (comparison candidate 1/2)")
-            _save_job(job)
-
-            whisper_result = whi_eng.transcribe(
-                wav_path,
-                language=language,
-                script_mode=settings.script_mode,
-                beam_size=settings.beam_size,
-                vad_filter=settings.vad_filter,
-                vad_min_silence_ms=settings.vad_min_silence_ms,
-                vad_speech_pad_ms=settings.vad_speech_pad_ms,
-                chunk_length_sec=settings.chunk_length_sec,
-                custom_vocab=vocab_list,
-                progress_cb=lambda pct, msg: on_progress(16 + (pct - 16) * 0.55, f"[Whisper] {msg}"),
-            )
-            whisper_words, align_report = validate_and_repair_word_timings(
-                whisper_result.words,
-                audio_duration=audio_duration,
-                alignment_method=whisper_result.alignment_method,
-                language=whisper_result.language or language,
-            )
-
-            detected_lang = whisper_result.language
-            use_marathi_indic = (language == "marathi") or (language == "auto" and detected_lang == "mr")
-            use_hindi_hinglish = (
-                language in ("hindi", "hinglish")
-                or (language == "auto" and detected_lang in ("hi", "ur"))
-            )
-
-            if use_marathi_indic:
-                ind_settings = settings.model_copy(update={"engine": "indic_conformer"})
-                ind_eng = REGISTRY.get_engine(ind_settings)
-                job.update(progress=62, message="Running AI4Bharat IndicConformer (marathi) candidate 2/2")
+            eff_lang = resolved_spoken_language if resolved_spoken_language != "auto" else "hindi"
+            if eff_lang == "marathi":
+                # Primary Marathi: AI4Bharat IndicConformer MR; Secondary: Whisper Large-v3 (no prompt)
+                ind_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "indic_conformer"}))
+                job.update(progress=18, message="Running AI4Bharat IndicConformer Marathi (candidate 1/2)")
                 _save_job(job)
                 indic_result = ind_eng.transcribe(
-                    wav_path,
-                    language="mr",
+                    asr_wav_path,
+                    language="marathi",
                     script_mode=settings.script_mode,
-                    custom_vocab=vocab_list,
-                    progress_cb=lambda pct, msg: on_progress(62 + (pct - 25) * 0.4, f"[AI4Bharat] {msg}"),
+                    progress_cb=lambda pct, msg: on_progress(18 + (pct - 25) * 0.45, f"[AI4Bharat] {msg}"),
                 )
                 indic_words, align_report = validate_and_repair_word_timings(
                     indic_result.words,
@@ -295,13 +292,65 @@ def _run_transcription_job(
                     alignment_method=indic_result.alignment_method,
                     language="mr",
                 )
-            elif use_hindi_hinglish:
-                hin_settings = settings.model_copy(update={"engine": "hinglish_ct2"})
-                hin_eng = REGISTRY.get_engine(hin_settings)
-                job.update(progress=62, message="Running Hinglish-Swift-CT2 (Hindi-English) candidate 2/2")
+
+                whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
+                job.update(progress=58, message="Running Whisper Large-v3 (candidate 2/2)")
+                _save_job(job)
+                whisper_result = whi_eng.transcribe(
+                    asr_wav_path,
+                    language="marathi",
+                    script_mode=settings.script_mode,
+                    beam_size=settings.beam_size,
+                    vad_filter=settings.vad_filter,
+                    vad_min_silence_ms=settings.vad_min_silence_ms,
+                    vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                    chunk_length_sec=settings.chunk_length_sec,
+                    progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Whisper] {msg}"),
+                )
+                whisper_words, _ = validate_and_repair_word_timings(
+                    whisper_result.words,
+                    audio_duration=audio_duration,
+                    alignment_method=whisper_result.alignment_method,
+                    language="mr",
+                )
+                primary_result = indic_result
+                diag.engine = f"compare (indic_conformer + {whisper_result.engine})"
+                diag.model_name = f"{indic_result.model_name} + {whisper_result.model_name}"
+                diag.device = indic_result.device
+                diag.provider = str((indic_result.metadata or {}).get("onnx_provider") or indic_result.device)
+                diag.compute_type = indic_result.compute_type
+                diag.model_load_sec = indic_result.model_load_sec + whisper_result.model_load_sec
+                diag.transcribe_sec = indic_result.transcribe_sec + whisper_result.transcribe_sec
+                diag.alignment_method = indic_result.alignment_method
+            else:
+                # Hindi / Hinglish / English comparison: Whisper Large-v3 + Hinglish-Apex (CT2)
+                whi_lang = "english" if eff_lang == "english" else "hindi"
+                whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
+                job.update(progress=18, message=f"Running Whisper Large-v3 ({whi_lang}) candidate 1/2")
+                _save_job(job)
+                whisper_result = whi_eng.transcribe(
+                    asr_wav_path,
+                    language=whi_lang,
+                    script_mode=settings.script_mode,
+                    beam_size=settings.beam_size,
+                    vad_filter=settings.vad_filter,
+                    vad_min_silence_ms=settings.vad_min_silence_ms,
+                    vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                    chunk_length_sec=settings.chunk_length_sec,
+                    progress_cb=lambda pct, msg: on_progress(18 + (pct - 25) * 0.45, f"[Whisper] {msg}"),
+                )
+                whisper_words, align_report = validate_and_repair_word_timings(
+                    whisper_result.words,
+                    audio_duration=audio_duration,
+                    alignment_method=whisper_result.alignment_method,
+                    language=whisper_result.language or whi_lang,
+                )
+
+                hin_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "hinglish_apex"}))
+                job.update(progress=58, message="Running Hinglish-Apex (CT2) candidate 2/2")
                 _save_job(job)
                 hinglish_result = hin_eng.transcribe(
-                    wav_path,
+                    asr_wav_path,
                     language="hinglish",
                     script_mode=settings.script_mode,
                     beam_size=settings.beam_size,
@@ -309,55 +358,50 @@ def _run_transcription_job(
                     vad_min_silence_ms=settings.vad_min_silence_ms,
                     vad_speech_pad_ms=settings.vad_speech_pad_ms,
                     chunk_length_sec=settings.chunk_length_sec,
-                    custom_vocab=vocab_list,
-                    progress_cb=lambda pct, msg: on_progress(62 + (pct - 25) * 0.4, f"[Hinglish-CT2] {msg}"),
+                    progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Hinglish-Apex] {msg}"),
                 )
-                hinglish_words, _ = validate_and_repair_word_timings(
+                hinglish_words, align_hin = validate_and_repair_word_timings(
                     hinglish_result.words,
                     audio_duration=audio_duration,
                     alignment_method=hinglish_result.alignment_method,
-                    language="hinglish",
+                    language="hi",
                 )
 
-            primary_result = indic_result or whisper_result
-            if indic_result:
-                diag.engine = "compare (indic_conformer + whisper)"
-                diag.model_name = f"{indic_result.model_name} + {whisper_result.model_name}"
-                diag.model_load_sec = whisper_result.model_load_sec + indic_result.model_load_sec
-                diag.transcribe_sec = whisper_result.transcribe_sec + indic_result.transcribe_sec
-                diag.alignment_method = "indic_conformer_ctc + whisper_dtw_comparison"
-            elif hinglish_result:
-                diag.engine = "compare (whisper + hinglish_ct2)"
+                if eff_lang == "hinglish":
+                    primary_result = hinglish_result
+                    align_report = align_hin
+                else:
+                    primary_result = whisper_result
+
+                diag.engine = f"compare ({primary_result.engine})"
                 diag.model_name = f"{whisper_result.model_name} + {hinglish_result.model_name}"
+                diag.device = primary_result.device
+                diag.provider = "CTranslate2 CUDA" if primary_result.device == "cuda" else "CTranslate2 CPU"
+                diag.compute_type = primary_result.compute_type
                 diag.model_load_sec = whisper_result.model_load_sec + hinglish_result.model_load_sec
                 diag.transcribe_sec = whisper_result.transcribe_sec + hinglish_result.transcribe_sec
-                diag.alignment_method = "whisper_dtw + hinglish_ct2_loanword_comparison"
-            else:
-                diag.engine = "compare (whisper_only)"
-                diag.model_name = whisper_result.model_name
-                diag.model_load_sec = whisper_result.model_load_sec
-                diag.transcribe_sec = whisper_result.transcribe_sec
-                diag.alignment_method = whisper_result.alignment_method
-
-            diag.compute_type = whisper_result.compute_type
-            diag.device = whisper_result.device
-            diag.alignment_limitations = list(align_report.limitations if align_report else [])
+                diag.alignment_method = primary_result.alignment_method
         else:
-            # Single-engine mode
-            engine = REGISTRY.get_engine(settings)
+            # Explicit or Auto-Routed single-primary engine
+            target_engine_id = resolve_primary_engine_id(settings.engine, resolved_spoken_language)
+            run_lang = resolved_spoken_language
+            if target_engine_id == "indic_conformer" and run_lang not in ("marathi", "mr", "hindi", "hi"):
+                run_lang = "marathi"
+
+            eng_settings = settings.model_copy(update={"engine": target_engine_id})
+            engine = REGISTRY.get_engine(eng_settings)
             job.update(progress=18, message=f"Loading {engine.display_name}")
             _save_job(job)
 
             asr_result = engine.transcribe(
-                wav_path,
-                language=language,
+                asr_wav_path,
+                language=run_lang,
                 script_mode=settings.script_mode,
                 beam_size=settings.beam_size,
                 vad_filter=settings.vad_filter,
                 vad_min_silence_ms=settings.vad_min_silence_ms,
                 vad_speech_pad_ms=settings.vad_speech_pad_ms,
                 chunk_length_sec=settings.chunk_length_sec,
-                custom_vocab=vocab_list,
                 progress_cb=on_progress,
             )
             primary_result = asr_result
@@ -366,14 +410,14 @@ def _run_transcription_job(
                 asr_result.words,
                 audio_duration=audio_duration,
                 alignment_method=asr_result.alignment_method,
-                language=asr_result.language or language,
+                language=asr_result.language or run_lang,
             )
             diag.alignment_sec = time.perf_counter() - t_align
 
             if asr_result.engine == "indic_conformer":
                 indic_result = asr_result
                 indic_words = repaired
-            elif asr_result.engine == "hinglish_ct2":
+            elif asr_result.engine in ("hinglish_apex", "hinglish_ct2"):
                 hinglish_result = asr_result
                 hinglish_words = repaired
             else:
@@ -384,63 +428,117 @@ def _run_transcription_job(
             diag.model_name = asr_result.model_name
             diag.compute_type = asr_result.compute_type
             diag.device = asr_result.device
+            diag.provider = str((asr_result.metadata or {}).get("onnx_provider") or ("CTranslate2 CUDA" if asr_result.device == "cuda" else "CPU"))
             diag.model_load_sec = asr_result.model_load_sec
             diag.transcribe_sec = asr_result.transcribe_sec
             diag.alignment_method = asr_result.alignment_method
             diag.alignment_limitations = list(align_report.limitations)
 
-        # Phase: Comparison, Mixed-Script Terminology Normalization & Script Mode
-        job.update(progress=92, message="Normalizing mixed-script terminology & comparing models")
-        t_script = time.perf_counter()
-
-        comparison_data: dict[str, Any] = {"disagreements": [], "terminology_changes": [], "whisper_evidence_transfers": 0, "disagreement_count": 0}
+        # Phase 1: Evidence-based candidate comparison (zero hardcoded vocab/stopwords)
+        t_comp = time.perf_counter()
+        comparison_data: dict[str, Any] = {
+            "disagreements": [],
+            "evidence_transfers": [],
+            "secondary_evidence_count": 0,
+            "disagreement_count": 0,
+        }
         comparison_mode = "single"
         if indic_words and whisper_words:
             comp_res = compare_and_merge_candidates(
                 indic_words,
                 whisper_words,
-                custom_vocab=vocab_list,
-                allow_only_loanword_transfer=False,
+                secondary_is_all_roman=False,
+                adopt_secondary_latin=True,
             )
-            base_merged_words = comp_res.merged_words if settings.preserve_terminology else indic_words
+            merged_words = comp_res.merged_words
             comparison_data = comp_res.to_dict()
             source_candidate = "merged"
             comparison_mode = "marathi_indic_whisper"
         elif whisper_words and hinglish_words:
-            comp_res = compare_and_merge_candidates(
-                whisper_words,
-                hinglish_words,
-                custom_vocab=vocab_list,
-                allow_only_loanword_transfer=True,
-            )
-            base_merged_words = comp_res.merged_words if settings.preserve_terminology else whisper_words
+            if resolved_spoken_language == "hinglish":
+                comp_res = compare_and_merge_candidates(
+                    hinglish_words,
+                    whisper_words,
+                    secondary_is_all_roman=False,
+                    adopt_secondary_latin=False,
+                )
+                source_candidate = "hinglish_apex"
+            else:
+                comp_res = compare_and_merge_candidates(
+                    whisper_words,
+                    hinglish_words,
+                    secondary_is_all_roman=True,
+                    adopt_secondary_latin=False,
+                )
+                source_candidate = "whisper"
+            merged_words = comp_res.merged_words
             comparison_data = comp_res.to_dict()
-            source_candidate = "merged"
             comparison_mode = "hindi_hinglish"
         else:
-            single_words = indic_words or hinglish_words or whisper_words
-            if settings.preserve_terminology:
-                uncertain_flags: list[dict[str, Any]] = []
-                base_merged_words, term_changes = apply_mixed_script_normalization(
-                    single_words, custom_vocab=vocab_list, uncertain_out=uncertain_flags
-                )
-                comparison_data["terminology_changes"] = [c.to_dict() for c in term_changes]
-                comparison_data["disagreements"] = uncertain_flags
-                comparison_data["disagreement_count"] = len(uncertain_flags)
+            merged_words = indic_words or hinglish_words or whisper_words
+            if indic_words:
+                source_candidate = "indic_conformer"
+            elif hinglish_words:
+                source_candidate = hinglish_result.engine if hinglish_result else "hinglish_apex"
             else:
-                base_merged_words = single_words
-            source_candidate = "indic_conformer" if indic_words else ("hinglish_ct2" if hinglish_words else "whisper")
+                source_candidate = "whisper"
 
-        resolved_script = resolve_script_mode(settings.script_mode, primary_result.language or language)
-        script_words = apply_script_and_correction(
-            base_merged_words,
-            script_mode=resolved_script,
-            language=primary_result.language or language,
-            use_correction=settings.use_correction,
+        # Phase 2: Optional Acoustic Forced Alignment via MMS_FA when audio has speech signal
+        eff_lang_code = primary_result.language or auto_detected_lang or resolved_spoken_language
+        needs_forced_align = (
+            settings.enable_forced_alignment
+            and quality_report.speech_level_dbfs > -62.0
+            and bool(merged_words)
+            and any(w.source in ("ctc_frame", "segment_unaligned", "estimated_segment_only") for w in merged_words)
         )
-        diag.script_sec = time.perf_counter() - t_script
+        if needs_forced_align:
+            REGISTRY.unload_all()
+            t_fa = time.perf_counter()
+            try:
+                aligned_words, fa_method, fa_notes = align_words_acoustically(
+                    asr_wav_path,
+                    merged_words,
+                    language=eff_lang_code,
+                )
+            finally:
+                unload_mms_aligner()
+            merged_words, align_report = validate_and_repair_word_timings(
+                aligned_words,
+                audio_duration=audio_duration,
+                alignment_method=fa_method,
+                language=eff_lang_code,
+            )
+            diag.alignment_sec += time.perf_counter() - t_fa
+            diag.alignment_method = fa_method
+            diag.alignment_limitations = list(fa_notes) + list(align_report.limitations)
+        elif align_report is not None:
+            diag.alignment_limitations = list(align_report.limitations)
 
-        # Smart cue segmentation from word timings
+        # Phase 3: Optional Local Punctuation Restoration (word-invariant)
+        job.update(progress=88, message="Restoring punctuation & syntactic boundaries")
+        t_punct = time.perf_counter()
+        try:
+            punct_words, punct_report = restore_punctuation_on_words(
+                merged_words,
+                language=eff_lang_code,
+                enabled=settings.enable_punctuation,
+            )
+        finally:
+            unload_punctuation_model()
+        diag.punctuation_sec = time.perf_counter() - t_punct
+        diag.punctuation_model = punct_report.model_name if punct_report.applied else punct_report.provider
+
+        # Phase 4: Script Conversion (6 modes, zero word substitution)
+        t_script = time.perf_counter()
+        resolved_script = resolve_script_mode(settings.script_mode, eff_lang_code)
+        script_words = apply_script_and_correction(
+            punct_words,
+            script_mode=resolved_script,
+            language=eff_lang_code,
+        )
+        diag.script_sec = (time.perf_counter() - t_script) + (time.perf_counter() - t_comp)
+
+        # Phase 5: Language-Aware Syntactic Cue Segmentation (Stanza UD + DP)
         t_seg = time.perf_counter()
         seg_cfg = SegmentationConfig(
             max_words_per_line=settings.max_words_per_line,
@@ -449,43 +547,52 @@ def _run_transcription_job(
             pause_threshold_sec=settings.pause_threshold_sec,
             max_chars_per_second=settings.max_chars_per_second,
         )
-        cues = segment_words_into_cues(script_words, seg_cfg, audio_duration=audio_duration)
+        cues, seg_method = segment_words_into_cues_with_info(
+            script_words,
+            seg_cfg,
+            audio_duration=audio_duration,
+            language=eff_lang_code,
+        )
         diag.segmentation_sec = time.perf_counter() - t_seg
+        diag.segmentation_method = seg_method
 
         diag.word_count = len(script_words)
         diag.cue_count = len(cues)
+        diag.audio_coverage_ratio = _word_audio_coverage(script_words, audio_duration)
         diag.gpu_after = query_gpu_telemetry()
         diag.total_sec = time.perf_counter() - t_total_start
 
         segments_out = [c.to_dict() for c in cues]
-        normalized_mixed_text = " ".join(w.text for w in base_merged_words).strip()
+        punctuated_text = " ".join(w.text for w in punct_words).strip()
         script_text = " ".join(w.text for w in script_words).strip()
 
         result = {
-            "language": primary_result.language,
+            "language": primary_result.language or auto_detected_lang,
             "requested_language": language,
-            "language_probability": round(float(primary_result.language_probability), 4),
+            "routed_language": resolved_spoken_language,
+            "language_probability": round(float(primary_result.language_probability or auto_detected_prob), 4),
             "duration": round(float(audio_duration), 3),
             "script_mode": resolved_script,
             "source_candidate": source_candidate,
             "comparison_mode": comparison_mode,
-            "preserve_terminology": settings.preserve_terminology,
-            "use_correction": settings.use_correction,
-            "mixed_script_normalized": settings.preserve_terminology and len(comparison_data["terminology_changes"]) > 0,
             "max_words_per_line": settings.max_words_per_line,
             "raw_text": primary_result.raw_text,
             "indic_raw_text": indic_result.raw_text if indic_result else None,
             "hinglish_raw_text": hinglish_result.raw_text if hinglish_result else None,
             "whisper_raw_text": whisper_result.raw_text if whisper_result else None,
-            "normalized_mixed_text": normalized_mixed_text,
+            "punctuated_text": punctuated_text,
+            "normalized_mixed_text": punctuated_text,
             "script_text": script_text,
             "segments": segments_out,
             "words": [w.to_dict() for w in script_words],
-            "raw_words": [w.to_dict() for w in base_merged_words],
+            "raw_words": [w.to_dict() for w in punct_words],
+            "pre_punct_words": [w.to_dict() for w in merged_words],
             "indic_raw_words": [w.to_dict() for w in indic_words] if indic_words else None,
             "hinglish_raw_words": [w.to_dict() for w in hinglish_words] if hinglish_words else None,
             "whisper_raw_words": [w.to_dict() for w in whisper_words] if whisper_words else None,
             "comparison": comparison_data,
+            "punctuation_report": punct_report.to_dict(),
+            "audio_quality": quality_report.to_dict(),
             "alignment_report": align_report.to_dict() if align_report else {},
             "diagnostics": diag.to_dict(),
         }
@@ -535,6 +642,8 @@ def health() -> dict[str, Any]:
         "model_loaded": len(reg_status["loaded_models"]) > 0,
         "device": settings.device,
         "compute_type": settings.compute_type,
+        "ct2_cuda_count": ctranslate2.get_cuda_device_count(),
+        "ort_providers": ort.get_available_providers(),
         "gpu": query_gpu_telemetry(),
         "engines": reg_status,
     }
@@ -542,11 +651,12 @@ def health() -> dict[str, Any]:
 
 @app.get("/api/config")
 def get_config() -> dict[str, Any]:
+    settings = load_settings()
     return {
-        "settings": load_settings().model_dump(),
-        "engines": ENGINE_CATALOG,
+        "settings": settings.model_dump(),
         "languages": list(SUPPORTED_LANGUAGES.keys()),
-        "gpu": query_gpu_telemetry(),
+        "script_modes": list(SUPPORTED_SCRIPT_MODES),
+        "engines": ENGINE_CATALOG,
     }
 
 
@@ -554,17 +664,6 @@ def get_config() -> dict[str, Any]:
 def update_config(payload: StudioSettings) -> dict[str, Any]:
     saved = save_settings(payload)
     return {"settings": saved.model_dump()}
-
-
-@app.get("/api/terminology")
-def get_terminology() -> dict[str, Any]:
-    return {"entries": load_terminology()}
-
-
-@app.post("/api/terminology")
-def update_terminology(payload: TerminologyPayload) -> dict[str, Any]:
-    saved = save_terminology(payload.entries)
-    return {"entries": saved, "count": len(saved)}
 
 
 @app.post("/api/transcribe")
@@ -578,11 +677,11 @@ async def transcribe(
     beam_size: int | None = Form(None),
     vad_filter: bool | None = Form(None),
     script_mode: str | None = Form(None),
+    audio_enhancement: str | None = Form(None),
     compare_models: bool | None = Form(None),
-    preserve_terminology: bool | None = Form(None),
-    custom_vocab: str | None = Form(None),
+    enable_punctuation: bool | None = Form(None),
+    enable_forced_alignment: bool | None = Form(None),
     max_words_per_line: int | None = Form(None),
-    use_correction: bool | None = Form(None),
     chunk_length_sec: int | None = Form(None),
 ) -> dict[str, str]:
     ext = Path(file.filename or "").suffix.lower()
@@ -598,11 +697,11 @@ async def transcribe(
         beam_size=beam_size,
         vad_filter=vad_filter,
         script_mode=script_mode,
+        audio_enhancement=audio_enhancement,
         compare_models=compare_models,
-        preserve_terminology=preserve_terminology,
-        custom_vocab=custom_vocab,
+        enable_punctuation=enable_punctuation,
+        enable_forced_alignment=enable_forced_alignment,
         max_words_per_line=max_words_per_line,
-        use_correction=use_correction,
         chunk_length_sec=chunk_length_sec,
     )
     save_settings(settings)
@@ -657,100 +756,90 @@ def _apply_resegment_to_result(
     *,
     duration_override: float | None = None,
 ) -> dict[str, Any]:
-    vocab_list = parse_custom_vocab(payload.custom_vocab)
     indic_items = result.get("indic_raw_words")
     hinglish_items = result.get("hinglish_raw_words")
     whisper_items = result.get("whisper_raw_words")
-    reseg_changes: list[dict[str, Any]] = []
+    lang = result.get("language") or result.get("requested_language")
+
     reseg_disagreements: list[dict[str, Any]] = []
+    reseg_transfers: list[dict[str, Any]] = []
 
     if payload.source_candidate == "indic_conformer" and indic_items:
         chosen_words = _deserialize_words(indic_items)
-        if payload.preserve_terminology:
-            chosen_words, tc = apply_mixed_script_normalization(
-                chosen_words, custom_vocab=vocab_list, uncertain_out=reseg_disagreements
-            )
-            reseg_changes = [c.to_dict() for c in tc]
-    elif payload.source_candidate == "hinglish_ct2" and hinglish_items:
+    elif payload.source_candidate in ("hinglish_apex", "hinglish_ct2") and hinglish_items:
         chosen_words = _deserialize_words(hinglish_items)
-        if payload.preserve_terminology:
-            chosen_words, tc = apply_mixed_script_normalization(
-                chosen_words, custom_vocab=vocab_list, uncertain_out=reseg_disagreements
-            )
-            reseg_changes = [c.to_dict() for c in tc]
     elif payload.source_candidate == "whisper" and whisper_items:
         chosen_words = _deserialize_words(whisper_items)
-        if payload.preserve_terminology:
-            chosen_words, tc = apply_mixed_script_normalization(
-                chosen_words, custom_vocab=vocab_list, uncertain_out=reseg_disagreements
-            )
-            reseg_changes = [c.to_dict() for c in tc]
     elif indic_items and whisper_items:
         comp = compare_and_merge_candidates(
             _deserialize_words(indic_items),
             _deserialize_words(whisper_items),
-            custom_vocab=vocab_list,
-            allow_only_loanword_transfer=False,
+            secondary_is_all_roman=False,
+            adopt_secondary_latin=True,
         )
-        chosen_words = comp.merged_words if payload.preserve_terminology else _deserialize_words(indic_items)
-        reseg_changes = [c.to_dict() for c in comp.terminology_changes]
+        chosen_words = comp.merged_words
         reseg_disagreements = [d.to_dict() for d in comp.disagreements]
+        reseg_transfers = [t.to_dict() for t in comp.evidence_transfers]
     elif whisper_items and hinglish_items:
         comp = compare_and_merge_candidates(
             _deserialize_words(whisper_items),
             _deserialize_words(hinglish_items),
-            custom_vocab=vocab_list,
-            allow_only_loanword_transfer=True,
+            secondary_is_all_roman=True,
+            adopt_secondary_latin=False,
         )
-        chosen_words = comp.merged_words if payload.preserve_terminology else _deserialize_words(whisper_items)
-        reseg_changes = [c.to_dict() for c in comp.terminology_changes]
+        chosen_words = comp.merged_words
         reseg_disagreements = [d.to_dict() for d in comp.disagreements]
-    elif result.get("raw_words") or result.get("words"):
-        chosen_words = _deserialize_words(result.get("raw_words") or result["words"])
-        if payload.preserve_terminology:
-            chosen_words, tc = apply_mixed_script_normalization(
-                chosen_words, custom_vocab=vocab_list, uncertain_out=reseg_disagreements
-            )
-            reseg_changes = [c.to_dict() for c in tc]
+        reseg_transfers = [t.to_dict() for t in comp.evidence_transfers]
+    elif result.get("pre_punct_words") or result.get("raw_words") or result.get("words"):
+        chosen_words = _deserialize_words(result.get("pre_punct_words") or result.get("raw_words") or result["words"])
     else:
         raise HTTPException(400, "No word-level timestamps available to re-segment.")
 
-    lang = result.get("language") or result.get("requested_language")
+    if payload.enable_punctuation and payload.source_candidate in ("indic_conformer", "merged", "whisper", "hinglish_apex", "hinglish_ct2"):
+        chosen_words, _ = restore_punctuation_on_words(
+            chosen_words,
+            language=lang,
+            enabled=payload.enable_punctuation,
+        )
+
     resolved_script = resolve_script_mode(payload.script_mode, lang)
     script_words = apply_script_and_correction(
         chosen_words,
         script_mode=resolved_script,
         language=lang,
-        use_correction=payload.use_correction,
     )
     dur_val = duration_override if duration_override is not None else float(result.get("duration") or 0.0)
-    cues = segment_words_into_cues(
+    cues, seg_method = segment_words_into_cues_with_info(
         script_words,
         SegmentationConfig(
             max_words_per_line=payload.max_words_per_line,
             pause_threshold_sec=payload.pause_threshold_sec,
         ),
         audio_duration=dur_val or None,
+        language=lang,
     )
 
-    normalized_mixed_text = " ".join(w.text for w in chosen_words).strip()
+    punct_text = " ".join(w.text for w in chosen_words).strip()
     result["segments"] = [c.to_dict() for c in cues]
     result["words"] = [w.to_dict() for w in script_words]
-    result["normalized_mixed_text"] = normalized_mixed_text
+    result["punctuated_text"] = punct_text
+    result["normalized_mixed_text"] = punct_text
     result["script_text"] = " ".join(w.text for w in script_words).strip()
     result["script_mode"] = resolved_script
     result["source_candidate"] = payload.source_candidate
     result["max_words_per_line"] = payload.max_words_per_line
-    if "comparison" in result and payload.preserve_terminology:
-        result["comparison"]["terminology_changes"] = reseg_changes
+    if "comparison" in result and (reseg_disagreements or reseg_transfers):
+        result["comparison"]["evidence_transfers"] = reseg_transfers
         result["comparison"]["disagreements"] = reseg_disagreements
         result["comparison"]["disagreement_count"] = len(reseg_disagreements)
     if "diagnostics" in result:
         result["diagnostics"]["cue_count"] = len(cues)
+        result["diagnostics"]["segmentation_method"] = seg_method
 
     return {
         "segments": result["segments"],
-        "normalized_mixed_text": normalized_mixed_text,
+        "punctuated_text": punct_text,
+        "normalized_mixed_text": punct_text,
         "script_text": result["script_text"],
         "source_candidate": payload.source_candidate,
         "script_mode": resolved_script,
@@ -761,7 +850,7 @@ def _apply_resegment_to_result(
 
 @app.post("/api/jobs/{job_id}/resegment")
 def resegment_job(job_id: str, payload: ResegmentRequest) -> dict[str, Any]:
-    """Switch candidate, apply mixed-script terminology, script mode, and smart cue segmentation without re-running ASR."""
+    """Switch candidate, script mode, or syntactic cue segmentation without re-running ASR."""
     job = _load_job(job_id)
     result = job.get("result")
     if not result:
@@ -777,11 +866,7 @@ def resegment_job(job_id: str, payload: ResegmentRequest) -> dict[str, Any]:
                 script_mode=out["script_mode"],
                 source_candidate=payload.source_candidate,
                 max_words_per_line=payload.max_words_per_line,
-                settings_patch={
-                    "custom_vocab": payload.custom_vocab,
-                    "preserve_terminology": payload.preserve_terminology,
-                    "use_correction": payload.use_correction,
-                },
+                settings_patch={"enable_punctuation": payload.enable_punctuation},
             )
         except Exception:
             pass
@@ -928,11 +1013,7 @@ def api_resegment_project(project_id: str, payload: ResegmentRequest) -> dict[st
         script_mode=out["script_mode"],
         source_candidate=payload.source_candidate,
         max_words_per_line=payload.max_words_per_line,
-        settings_patch={
-            "custom_vocab": payload.custom_vocab,
-            "preserve_terminology": payload.preserve_terminology,
-            "use_correction": payload.use_correction,
-        },
+        settings_patch={"enable_punctuation": payload.enable_punctuation},
     )
     out["updated_at"] = saved["updated_at"]
     return out
@@ -971,6 +1052,31 @@ def api_project_media(project_id: str) -> FileResponse:
         raise HTTPException(400, str(exc)) from exc
     except (KeyError, FileNotFoundError) as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/waveform")
+def api_project_waveform(project_id: str, buckets: int = 240) -> dict[str, Any]:
+    """Return lightweight normalized peak envelope for the editor timeline waveform."""
+    try:
+        media_path = get_project_media_path(project_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except (KeyError, FileNotFoundError) as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+    n_buckets = max(40, min(600, int(buckets)))
+    cache_dir = Path(media_path).parent.parent / "cache"
+    wav_path, dur, _ = extract_mono_wav(media_path, use_cache=True, cache_dir=cache_dir)
+    samples, _ = sf.read(str(wav_path), dtype="float32")
+    if samples.ndim > 1:
+        samples = np.mean(samples, axis=1)
+    if len(samples) == 0:
+        return {"duration": 0.0, "peaks": [0.0] * n_buckets}
+    chunks = np.array_split(np.abs(samples), n_buckets)
+    raw_peaks = [float(np.max(c)) if len(c) else 0.0 for c in chunks]
+    max_p = max(raw_peaks) or 1.0
+    peaks = [round(p / max_p, 3) for p in raw_peaks]
+    return {"duration": round(dur, 3), "peaks": peaks}
 
 
 @app.get("/api/projects/{project_id}/thumbnail")

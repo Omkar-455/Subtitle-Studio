@@ -1,137 +1,55 @@
 from __future__ import annotations
 
+import gc
+import logging
 import re
+import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from app.config import MODELS_DIR
 from app.models.base import WordTiming
+
+logger = logging.getLogger(__name__)
 
 SENTENCE_END_CHARS = (".", "?", "!", "।", "॥")
 CLAUSE_END_CHARS = (",", ";", ":", "—")
 
-# Postpositions / case markers that must bind tightly to the preceding noun/phrase.
-POSTPOSITIONS = {
-    # Marathi
-    "च्या", "चा", "ची", "चे", "चं", "ला", "मध्ये", "मधे", "वर", "साठी", "आधी",
-    "पूर्वी", "नंतर", "बद्दल", "सोबत", "सोबतच", "कडून", "पासून", "पर्यंत", "शिवाय", "मधून",
-    # Hindi
-    "का", "की", "के", "में", "मे", "पर", "पे", "से", "को", "तक", "लिए", "साथ",
-    "बाद", "पहले", "बारे", "पास",
-    # Roman Hinglish / Marathi
-    "chya", "cha", "chi", "che", "la", "madhye", "var", "sathi", "aadhi",
-    "purvi", "baddal", "sobat", "sobatch", "ka", "ki", "ke", "mein", "me",
-    "pe", "par", "se", "ko", "tak", "liye", "lie", "baare", "baad", "paas",
-}
-
-# Genitive / linking markers that bind strongly forward to the following head noun as well.
-GENITIVE_LINKERS = {
-    "च्या", "चा", "ची", "चे", "चं", "का", "की", "के",
-    "chya", "cha", "chi", "che", "ka", "ki", "ke", "of",
-}
-
-# Auxiliary, copula, and modal verbs (bind tightly to preceding main verb/stem; good break AFTER).
-AUX_VERBS = {
-    # Marathi
-    "आहे", "आहेत", "नाही", "नाहीत", "पाहिजे", "पाहिजेत", "असेल", "असतील",
-    "असतात", "असते", "असतो", "शकतो", "शकते", "शकता", "झालं", "झाला", "झाली",
-    "झाले", "लागतो", "लागते", "लागतात", "होतो", "होते", "होती", "होतोय",
-    "आलं", "आले", "आला", "आली", "करूया", "करू", "करा", "दिलेले", "आहोत",
-    # Hindi
-    "है", "हैं", "हूँ", "हूं", "था", "थी", "थे", "होगा", "होगी", "होंगे",
-    "गया", "गई", "गए", "रहा", "रही", "रहे", "सकता", "सकते", "सकती", "चाहिए",
-    "जाएगा", "जाएगी", "पाएगी", "होता", "होती", "होते", "दिया", "करो", "करें",
-    # Roman Hinglish / Marathi
-    "aahe", "aahet", "naahi", "nahi", "pahije", "asel", "astil", "shakta",
-    "shakto", "jhala", "aala", "aale", "aahot", "karuya", "karu", "kara",
-    "hai", "hain", "hoon", "tha", "thi", "the", "hoga", "hogi", "ho",
-    "raha", "rahi", "rahe", "gaee", "gaya", "jaata", "jaaega", "jaaegi",
-    "paaeegi", "paaegi", "aajaaege", "chaahie", "hote", "hoti",
-    "diya", "karo", "rahie", "karate", "rakha", "hona",
-}
-
-# Light verb stems that precede an auxiliary (never split AFTER these before an auxiliary).
-VERB_STEMS = {
-    "lag", "mil", "aa", "kar", "di", "ban", "bana", "de", "le", "ja", "ho",
-    "aaee", "dete", "karane", "lene", "baat", "bataaegi", "bolata", "hota",
-    "karate", "padhaati", "karati",
-    "कर", "हो", "दे", "ले", "जा", "आ", "बना", "मिल", "लग", "चालू",
-    "झालं", "आलं", "आले", "केले", "करू", "होऊ", "दिलेले", "करायची", "करता",
-}
-
-# Subject pronouns that naturally start a clause (avoid stranding them at the end of a cue).
-SUBJECT_PRONOUNS = {
-    "मी", "तुम्ही", "आपण", "आम्ही", "तो", "ती", "ते",
-    "मैं", "तुम", "आप", "हम", "वो", "वह",
-    "main", "mainne", "maine", "aap", "hum", "ham", "vo", "woh", "tum",
-    "mi", "tumhi", "apan", "i", "we", "you", "they", "he", "she",
-}
-
-# Clause-introducing conjunctions / subordinators / discourse starters.
-CLAUSE_STARTERS = {
-    "आणि", "किंवा", "पण", "तर", "जर", "कारण", "म्हणून", "त्यामुळे", "त्यामध्ये",
-    "यामध्ये", "म्हणजे", "जेव्हा", "तेव्हा", "बाकी", "अरे",
-    "और", "लेकिन", "पर", "तो", "अगर", "क्योंकि", "इसलिए", "जब", "तब", "बाकी",
-    "aur", "lekin", "par", "toh", "agar", "kyunki", "isliye", "jab", "tab",
-    "baaki", "actually", "otherwise", "adaravaais", "because", "although",
-    "since", "so", "then", "but", "if", "when", "while", "whereas", "and", "or",
-}
-
-# Coordinating conjunctions that can also link a short 2-item pair within a cue.
-COORD_CONJ = {"आणि", "किंवा", "व", "और", "या", "aani", "kinva", "aur", "ya", "and", "or"}
-
-DETERMINERS_AND_MODIFIERS = {
-    # Marathi
-    "माझा", "माझी", "माझे", "माझं", "तुमचा", "तुमची", "तुमचे", "तुमचं", "तुमच्या",
-    "आपला", "आपली", "आपले", "आपलं", "हा", "ही", "हे", "तो", "ती", "ते", "या", "त्या",
-    "अजून", "खूप", "अशी", "अशाच", "सगळे", "काही", "किमान", "चांगली", "चांगले", "चांगला",
-    "तीन", "दोन", "एक", "चार", "पाच", "सहा", "सात", "वेगवेगळे", "संपूर्ण",
-    # Hindi
-    "मेरा", "मेरी", "मेरे", "आपका", "आपकी", "आपके", "तुम्हारा", "तुम्हारी",
-    "यह", "ये", "वो", "इस", "उस", "इन", "उन", "सारे", "सारी", "बहुत", "कोई", "कुछ",
-    "एक", "दो", "तीन", "चार", "पांच", "पहला", "दूसरा", "तीसरा", "थोड़ा", "थोडं",
-    # Roman Hinglish / English
-    "majha", "majhi", "majhe", "tumcha", "tumchi", "tumche", "aapka", "aapke",
-    "aapako", "apana", "apne", "is", "us", "saare", "saari", "bahut", "koi",
-    "kuchh", "ek", "do", "teen", "char", "paach", "thoda", "my", "your", "his",
-    "her", "our", "their", "this", "that", "these", "those", "a", "an", "the",
-    "some", "any", "few", "many", "all", "no", "every", "other", "very",
-    "really", "one", "two", "three", "four", "five", "six", "seven", "first",
-    "second", "third", "lot", "amount", "part", "free", "basic", "oily",
-    "deep", "specific", "chemical", "carbon", "fatty", "omega-3", "vitamin",
-    # Interrogatives (keep bound to following verb/noun: "kya hota hai", "kaise karani hai")
-    "क्या", "कैसे", "कब", "कहाँ", "कौन", "क्यों", "काय", "कसं", "कसे", "कोण", "कधी", "कुठे",
-    "kya", "kaise", "kab", "kahan", "kaun", "kay", "kasa", "what", "how",
-}
-
-ENG_PREPOSITIONS = {
-    "of", "in", "on", "at", "to", "for", "with", "from", "by", "about",
-    "during", "into", "onto", "as",
-}
-
-NEGATIONS = {"नाही", "नहीं", "नको", "मत", "nahi", "naahi", "mat", "not", "never", "na"}
-
-# High-cohesion multi-word technical / idiomatic pairs (checked case-insensitively on adjacent Roman/mixed tokens)
-TIGHT_PAIR_FIRST = {
-    "basic", "skincare", "face", "deep", "pigmentation", "depigmenting",
-    "oily", "vitamin", "omega-3", "fatty", "chemical", "carbon", "three",
-    "five", "lot", "amount", "hair", "uneven", "data", "ai", "problem",
-    "road", "peer", "wedding", "night", "dr.", "part",
-}
-TIGHT_PAIR_SECOND = {
-    "skincare", "routine", "wash", "pigmentation", "serum", "skin", "c",
-    "d3", "fatty", "acid", "peeling", "peel", "months", "supplements", "of",
-    "amount", "sunscreen", "color", "tone", "science", "analytics", "analyst",
-    "engineer", "solving", "map", "pressure", "shweta", "4",
-}
-
 _PUNCT_ONLY_RE = re.compile(r"^[^\w\u0900-\u097F]+$")
-_NUM_RE = re.compile(r"^\d+(?:st|nd|rd|th)?(?:-\d+)?$", re.IGNORECASE)
-_ROMAN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9'’.\-]*$")
+_ROMAN_ALPHA_RE = re.compile(r"^[A-Za-z][A-Za-z0-9'’.\-]*$")
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+
+# Structural UD relations/UPOS tags derived dynamically from Stanza parser (no fixed lexical word lists)
+_TIGHT_DEPENDENT_DEPRELS = frozenset(
+    {
+        "case",
+        "aux",
+        "aux:pass",
+        "cop",
+        "det",
+        "amod",
+        "compound",
+        "flat",
+        "fixed",
+        "nummod",
+        "mark",
+        "nmod:poss",
+        "cc",
+        "goeswith",
+    }
+)
+_CLAUSE_OPEN_DEPRELS = frozenset({"mark", "cc", "advcl", "ccomp", "parataxis", "conj"})
+
+_STANZA_LOCK = threading.Lock()
+_STANZA_PIPELINES: dict[str, Any] = {}
+_STANZA_FAILED_LANGS: set[str] = set()
+_STANZA_DIR = MODELS_DIR / "stanza"
 
 
 @dataclass
 class SegmentationConfig:
-    max_words_per_line: int = 4  # Ideal word target (defaults to 4, hard cap 5)
+    max_words_per_line: int = 4  # Ideal target (strict max 5)
     hard_max_words: int = 5
     min_duration_sec: float = 0.55
     max_duration_sec: float = 4.2
@@ -156,6 +74,7 @@ class SubtitleCue:
             "end": round(float(self.end), 3),
             "text": self.text,
             "word_count": len(self.words),
+            "words": [w.to_dict() for w in self.words],
         }
         if self.review_flags:
             payload["review_flags"] = self.review_flags
@@ -163,31 +82,23 @@ class SubtitleCue:
 
 
 @dataclass
-class _WordInfo:
+class _TokenSyntax:
     word: WordTiming
     clean: str
     is_roman: bool
-    is_num: bool
     ends_sentence: bool
     ends_clause: bool
-    is_postposition: bool
-    is_genitive: bool
-    is_aux: bool
-    is_clause_starter: bool
-    is_coord_conj: bool
-    is_det_mod: bool
-    is_eng_prep: bool
-    is_neg: bool
-    is_verb_stem: bool
-    is_subj_pronoun: bool
+    upos: str = "X"
+    deprel: str = ""
+    head_offset: int = 0  # Relative index (head_token_index - current_token_index); 0 = root/none
 
 
 def _clean_token(text: str) -> str:
-    return text.strip(".,?!।॥;:\"'”’()[]{}").lower()
+    return (text or "").strip(".,?!।॥;:\"'”’()[]{}").lower()
 
 
 def _ends_with(text: str, charset: tuple[str, ...]) -> bool:
-    stripped = text.strip().rstrip("\"'”’)]")
+    stripped = (text or "").strip().rstrip("\"'”’)]")
     return bool(stripped) and stripped.endswith(charset)
 
 
@@ -196,7 +107,7 @@ def _join_words(words: list[WordTiming]) -> str:
 
 
 def _fold_standalone_punctuation(words: list[WordTiming]) -> list[WordTiming]:
-    """Attach standalone punctuation tokens to the preceding word so they never count as extra words."""
+    """Attach standalone punctuation tokens onto preceding word without inventing extra words."""
     folded: list[WordTiming] = []
     for w in words:
         txt = (w.text or "").strip()
@@ -210,6 +121,10 @@ def _fold_standalone_punctuation(words: list[WordTiming]) -> list[WordTiming]:
                 text=f"{prev.text}{txt}",
                 probability=prev.probability,
                 source=prev.source,
+                raw_start=prev.raw_start,
+                raw_end=prev.raw_end,
+                correction_reason=prev.correction_reason,
+                is_estimated=prev.is_estimated,
             )
             continue
         folded.append(
@@ -219,154 +134,232 @@ def _fold_standalone_punctuation(words: list[WordTiming]) -> list[WordTiming]:
                 text=txt,
                 probability=w.probability,
                 source=w.source,
+                raw_start=w.raw_start,
+                raw_end=w.raw_end,
+                correction_reason=w.correction_reason,
+                is_estimated=w.is_estimated,
             )
         )
     return folded
 
 
-def _analyze_word(w: WordTiming) -> _WordInfo:
-    clean = _clean_token(w.text)
-    is_roman = bool(clean) and bool(_ROMAN_RE.match(clean)) and any(c.isalpha() for c in clean)
-    is_num = bool(_NUM_RE.match(clean))
-    return _WordInfo(
-        word=w,
-        clean=clean,
-        is_roman=is_roman,
-        is_num=is_num,
-        ends_sentence=_ends_with(w.text, SENTENCE_END_CHARS),
-        ends_clause=_ends_with(w.text, CLAUSE_END_CHARS),
-        is_postposition=clean in POSTPOSITIONS,
-        is_genitive=clean in GENITIVE_LINKERS,
-        is_aux=clean in AUX_VERBS,
-        is_clause_starter=clean in CLAUSE_STARTERS,
-        is_coord_conj=clean in COORD_CONJ,
-        is_det_mod=clean in DETERMINERS_AND_MODIFIERS,
-        is_eng_prep=clean in ENG_PREPOSITIONS,
-        is_neg=clean in NEGATIONS,
-        is_verb_stem=clean in VERB_STEMS,
-        is_subj_pronoun=clean in SUBJECT_PRONOUNS,
-    )
+def unload_stanza_pipelines() -> None:
+    """Release cached Stanza NLP pipelines to free PyTorch host RAM before heavy CUDA ASR loads."""
+    with _STANZA_LOCK:
+        if _STANZA_PIPELINES:
+            _STANZA_PIPELINES.clear()
+            gc.collect()
 
 
-def _is_tight_english_pair(prev: _WordInfo, curr: _WordInfo) -> bool:
-    if prev.clean in TIGHT_PAIR_FIRST and curr.clean in TIGHT_PAIR_SECOND:
-        return True
-    # "vitamin C", "vitamin D3", "part 4"
-    if prev.clean in {"vitamin", "part", "level", "phase", "step", "type"} and (curr.is_num or len(curr.clean) <= 2):
-        return True
-    # Keep "of <noun>" or "<noun> of" tightly bound
-    if prev.clean == "of" or curr.clean == "of":
-        return True
-    return False
+def _get_stanza_pipeline(lang_code: str) -> Any | None:
+    if lang_code in _STANZA_FAILED_LANGS:
+        return None
+    if lang_code in _STANZA_PIPELINES:
+        return _STANZA_PIPELINES[lang_code]
+    with _STANZA_LOCK:
+        if lang_code in _STANZA_PIPELINES:
+            return _STANZA_PIPELINES[lang_code]
+        if lang_code in _STANZA_FAILED_LANGS:
+            return None
+        lang_dir = _STANZA_DIR / lang_code
+        if not lang_dir.exists():
+            _STANZA_FAILED_LANGS.add(lang_code)
+            return None
+        try:
+            import stanza
+
+            # Single-resident pipeline cache prevents >1 GB Stanza RAM accumulation on 16GB hosts
+            if _STANZA_PIPELINES:
+                _STANZA_PIPELINES.clear()
+                gc.collect()
+
+            nlp = stanza.Pipeline(
+                lang=lang_code,
+                dir=str(_STANZA_DIR),
+                processors="tokenize,pos,lemma,depparse",
+                tokenize_pretokenized=True,
+                use_gpu=False,
+                download_method=None,
+                logging_level="ERROR",
+            )
+            _STANZA_PIPELINES[lang_code] = nlp
+            return nlp
+        except Exception as exc:
+            logger.warning("Stanza '%s' pipeline unavailable: %s", lang_code, exc)
+            if not any(k in str(exc).lower() for k in ("memory", "alloc", "1455")):
+                _STANZA_FAILED_LANGS.add(lang_code)
+            return None
 
 
-def _boundary_cost(infos: list[_WordInfo], j: int, cfg: SegmentationConfig) -> float:
-    """Score the desirability of placing a subtitle break between infos[j-1] and infos[j].
+def _run_stanza_annotations(words: list[WordTiming], language: str | None) -> tuple[list[_TokenSyntax], str]:
+    """Annotate exact ASR words with Stanza UD syntax (no token splitting, no lexical word lists).
 
-    Lower (negative) cost = strongly preferred natural break.
-    Higher (positive) cost = penalized awkward break inside a connected phrase.
+    Code-switched English sub-spans inside Marathi/Hindi sentences are additionally tagged with
+    Stanza English UD so mixed noun/prepositional phrases get valid English syntactic structure.
     """
+    tokens = [
+        _TokenSyntax(
+            word=w,
+            clean=_clean_token(w.text),
+            is_roman=bool(_ROMAN_ALPHA_RE.match(_clean_token(w.text))),
+            ends_sentence=_ends_with(w.text, SENTENCE_END_CHARS),
+            ends_clause=_ends_with(w.text, CLAUSE_END_CHARS),
+        )
+        for w in words
+    ]
+    if not tokens:
+        return tokens, "prosody_punctuation_dp_fallback"
+
+    has_dev = any(bool(_DEVANAGARI_RE.search(t.word.text)) for t in tokens)
+    lang_norm = (language or "").lower().strip()
+    if lang_norm in ("mr", "marathi") or (has_dev and lang_norm in ("auto", "")):
+        primary_code = "mr"
+    elif lang_norm in ("hi", "hindi"):
+        primary_code = "hi"
+    elif lang_norm in ("en", "english") or not has_dev:
+        primary_code = "en"
+    else:
+        primary_code = "hi"
+
+    primary_nlp = _get_stanza_pipeline(primary_code)
+    used_stanza = False
+
+    # Chunk sentences by terminal punctuation so depparse gets clean clause contexts
+    sent_ranges: list[tuple[int, int]] = []
+    start_i = 0
+    for idx, t in enumerate(tokens):
+        if t.ends_sentence or idx - start_i >= 35:
+            sent_ranges.append((start_i, idx + 1))
+            start_i = idx + 1
+    if start_i < len(tokens):
+        sent_ranges.append((start_i, len(tokens)))
+
+    if primary_nlp is not None:
+        try:
+            batch_inputs = [[(_clean_token(tokens[k].word.text) or tokens[k].word.text) for k in range(s, e)] for s, e in sent_ranges]
+            doc = primary_nlp(batch_inputs)
+            if len(doc.sentences) == len(sent_ranges):
+                for (s, e), sent in zip(sent_ranges, doc.sentences):
+                    if len(sent.words) == (e - s):
+                        for local_i, sw in enumerate(sent.words):
+                            tok = tokens[s + local_i]
+                            tok.upos = str(sw.upos or "X")
+                            tok.deprel = str(sw.deprel or "").split(":")[0]
+                            tok.head_offset = (int(sw.head) - 1 - local_i) if int(sw.head or 0) > 0 else 0
+                used_stanza = True
+        except Exception as exc:
+            logger.warning("Stanza primary UD parse failed (%s): %s", primary_code, exc)
+
+    # Enrich contiguous English runs >= 2 words inside Marathi/Hindi sentences only when runs actually exist
+    if primary_code != "en":
+        run_start: int | None = None
+        en_runs: list[tuple[int, int]] = []
+        for idx, tok in enumerate(tokens):
+            if tok.is_roman:
+                if run_start is None:
+                    run_start = idx
+            else:
+                if run_start is not None and idx - run_start >= 2:
+                    en_runs.append((run_start, idx))
+                run_start = None
+        if run_start is not None and len(tokens) - run_start >= 2:
+            en_runs.append((run_start, len(tokens)))
+
+        if en_runs:
+            en_nlp = _get_stanza_pipeline("en")
+            if en_nlp is not None:
+                try:
+                    en_inputs = [[(_clean_token(tokens[k].word.text) or tokens[k].word.text) for k in range(s, e)] for s, e in en_runs]
+                    en_doc = en_nlp(en_inputs)
+                    if len(en_doc.sentences) == len(en_runs):
+                        for (s, e), sent in zip(en_runs, en_doc.sentences):
+                            if len(sent.words) == (e - s):
+                                for local_i, sw in enumerate(sent.words):
+                                    tok = tokens[s + local_i]
+                                    tok.upos = str(sw.upos or tok.upos)
+                                    tok.deprel = str(sw.deprel or tok.deprel)
+                                    tok.head_offset = (int(sw.head) - 1 - local_i) if int(sw.head or 0) > 0 else 0
+                        used_stanza = True
+                except Exception:
+                    pass
+
+    method = f"stanza_ud_{primary_code}_dp" if used_stanza else "prosody_punctuation_dp_fallback"
+    return tokens, method
+
+
+def _boundary_cost(infos: list[_TokenSyntax], j: int, cfg: SegmentationConfig, use_ud: bool) -> float:
+    """Compute subtitle break desirability between infos[j-1] and infos[j] using prosody + UD syntax."""
     prev = infos[j - 1]
     curr = infos[j]
     gap = curr.word.start - prev.word.end
 
     cost = 0.0
-
-    # 1. Punctuation & prosodic pauses
     if prev.ends_sentence:
-        cost -= 22.0
+        cost -= 24.0
     elif prev.ends_clause:
-        cost -= 10.5
+        cost -= 11.0
 
     if gap >= max(0.45, cfg.pause_threshold_sec * 1.4):
-        cost -= 13.0
+        cost -= 13.5
     elif gap >= cfg.pause_threshold_sec:
-        cost -= 7.5
+        cost -= 8.0
     elif gap >= 0.14:
-        cost -= 3.0
+        cost -= 3.2
     elif gap < 0.03:
-        cost += 0.8
+        cost += 1.0
 
-    # If hard sentence punctuation or long pause separates them, grammar cohesion doesn't block split.
     if prev.ends_sentence or gap >= 0.55:
         return cost
 
-    # 2. Grammatical & phrase-cohesion penalties (prevent breaking connected constructions)
-    if curr.is_postposition:
-        # Never separate postposition ("च्या", "ला", "आधी", "को", "में", "से") from its noun.
-        cost += 15.0
+    if use_ud:
+        # Never split across direct local syntactic attachment (e.g., noun<-case/postposition,
+        # verb<-aux, det->noun, amod->noun, compound/nummod edges inferred by Stanza UD parser).
+        prev_attaches_to_curr = prev.head_offset == 1
+        curr_attaches_to_prev = curr.head_offset == -1
 
-    if prev.is_genitive:
-        # Never split right after genitive linker ("X च्या | Y", "lot of | amount", "amount of | sunscreen").
-        cost += 14.0
+        if curr_attaches_to_prev and (
+            curr.deprel.split(":")[0] in _TIGHT_DEPENDENT_DEPRELS
+            or curr.upos in ("ADP", "AUX", "PART")
+        ):
+            cost += 15.0
 
-    if prev.is_eng_prep or (prev.is_roman and prev.clean in {"a", "an", "the", "my", "your", "our", "this", "that"}):
-        cost += 12.5
+        if prev_attaches_to_curr and (
+            prev.deprel.split(":")[0] in _TIGHT_DEPENDENT_DEPRELS
+            or prev.upos in ("DET", "NUM", "ADJ", "ADP", "SCONJ", "CCONJ")
+        ):
+            cost += 14.0
 
-    if curr.is_aux and not prev.is_clause_starter and not prev.ends_clause:
-        # Keep verb stem + auxiliary together ("आलं आहे", "करायची आहे", "करू शकता", "aa paaeegi", "mil rahi hai").
-        cost += 14.5
+        # Avoid splitting right inside tight short-distance syntactic links inside a phrase
+        if (prev_attaches_to_curr or curr_attaches_to_prev) and not prev.ends_clause:
+            cost += 4.5
 
-    if prev.is_verb_stem and curr.is_aux:
-        cost += 14.0
+        # Do not strand SCONJ / CCONJ / DET / ADP at end of a cue
+        if prev.upos in ("SCONJ", "DET", "ADP"):
+            cost += 13.0
+        elif prev.upos == "CCONJ":
+            cost += 5.5
 
-    if prev.is_neg and not curr.is_clause_starter:
-        # Keep negation attached to its verb ("नाही झालं", "mat rahie", "nahi mil").
-        cost += 11.0
+        # Reward breaking AFTER completed finite verb / predicate / copula phrase
+        if prev.upos in ("VERB", "AUX") and not curr_attaches_to_prev and curr.upos not in ("AUX", "ADP", "PART"):
+            cost -= 8.5
 
-    if prev.is_det_mod or prev.is_num:
-        # Keep determiner/possessive/number + noun together ("तीन महिन्यावर", "माझी skin", "five supplements").
-        if not curr.is_clause_starter:
-            cost += 11.5
-
-    if prev.is_subj_pronoun and not curr.is_clause_starter and not prev.ends_clause:
-        # Avoid stranding a subject pronoun ("aap", "mainne", "तुम्ही") at the end of a cue.
-        cost += 7.5
-
-    if _is_tight_english_pair(prev, curr):
-        cost += 15.0
-    elif prev.is_roman and curr.is_roman and not prev.is_clause_starter and not curr.is_clause_starter and not prev.ends_clause:
-        # Moderate cohesion for general English noun/adj sequences ("oily skin", "data science", "peer pressure")
-        cost += 4.5
-
-    # Keep Marathi/Hindi adjective or participle endings bound to following noun/verb when spoken tightly.
-    if not prev.is_roman and not curr.is_roman and not prev.ends_clause:
-        if prev.clean.endswith(("ायची", "ायचा", "ायचे", "णार", "लेला", "लेली", "लेले", "ून")) and not prev.is_aux:
-            cost += 8.5
-
-    # Never leave a subordinating starter ("तर", "जर", "कारण", "की", "toh", "ki") stranded at cue end.
-    # Coordinating conjunctions ("आणि", "किंवा", "and", "or") carry a milder trailing penalty so
-    # DP can end on them rather than breaking inside a 5-word noun phrase like "lot of amount of sunscreen".
-    if prev.is_coord_conj:
-        cost += 5.5
-    elif prev.is_clause_starter:
-        cost += 16.5
-
-    # 3. Grammatical completion rewards (good places to break AFTER prev / BEFORE curr)
-    if prev.is_aux and not prev.is_verb_stem and not curr.is_aux and not curr.is_postposition:
-        # Completed finite verb/clause ("... आहे |", "... पाहिजे |", "... करूया |", "... hai |").
-        cost -= 8.5
-
-    if curr.is_subj_pronoun and (prev.is_aux or prev.is_clause_starter or prev.ends_clause):
-        cost -= 2.5
-
-    if curr.is_clause_starter and not prev.is_det_mod and not prev.is_genitive:
-        # Prefer starting the next cue on a clause starter ("... | तर आपण", "... | कारण", "... | आणि जर")
-        # UNLESS it's a tight 2-item list conjunction ("vitamin C आणि glutathione") with <0.1s pause.
-        if curr.is_coord_conj and gap < 0.12 and j >= 2 and infos[j - 2].is_roman and j + 1 < len(infos) and infos[j + 1].is_roman:
-            cost += 2.0
-        else:
-            cost -= 8.0
+        # Reward breaking BEFORE clause-opening coordinator / subordinator
+        if curr.upos in ("SCONJ", "CCONJ") and not prev.ends_clause and gap >= 0.04:
+            if not (curr.upos == "CCONJ" and prev.upos in ("NOUN", "PROPN") and gap < 0.08):
+                cost -= 7.0
+    else:
+        # Pure prosody + punctuation + code-switch-span fallback (no lexical lists)
+        if prev.is_roman and curr.is_roman and not prev.ends_clause and gap < 0.12:
+            cost += 3.5
 
     return cost
 
 
-def _cue_cost(infos: list[_WordInfo], i: int, j: int, cfg: SegmentationConfig, ideal_words: int) -> float:
-    """Score the internal quality of cue infos[i:j]."""
+def _cue_cost(infos: list[_TokenSyntax], i: int, j: int, cfg: SegmentationConfig, ideal_words: int, use_ud: bool) -> float:
     k = j - i
     cost = 0.0
 
-    # Word count preference: ideal 4, allow 3 or 5 to preserve complete phrases, avoid 1-word orphans.
+    # Strict length shaping: prefer 4 words, allow 3 or 5 to preserve complete phrases, avoid 1-word orphans.
     if k == ideal_words:
         cost += 0.0
     elif k == 3:
@@ -378,25 +371,26 @@ def _cue_cost(infos: list[_WordInfo], i: int, j: int, cfg: SegmentationConfig, i
     elif k == 1:
         prev_ok = i == 0 or infos[i - 1].ends_sentence or (infos[i].word.start - infos[i - 1].word.end >= 0.45)
         next_ok = j == len(infos) or infos[i].ends_sentence or (infos[j].word.start - infos[i].word.end >= 0.45)
-        cost += 5.5 if (prev_ok and next_ok) else 18.0
+        cost += 5.5 if (prev_ok and next_ok) else 18.5
 
-    # Reward starting a cue cleanly on a clause starter or ending cleanly on sentence/clause/finite verb.
-    if infos[i].is_clause_starter and k >= 2:
-        cost -= 1.2
-    if infos[j - 1].ends_sentence or infos[j - 1].ends_clause or infos[j - 1].is_aux:
-        cost -= 1.5
+    if use_ud:
+        if infos[i].upos in ("SCONJ", "CCONJ") and k >= 2:
+            cost -= 1.2
+        if infos[j - 1].ends_sentence or infos[j - 1].ends_clause or infos[j - 1].upos == "AUX":
+            cost -= 1.5
+    else:
+        if infos[j - 1].ends_sentence or infos[j - 1].ends_clause:
+            cost -= 1.5
 
-    # Penalize cues that swallow a strong internal sentence/pause split when they could have split there.
     for m in range(i + 1, j):
         if infos[m - 1].ends_sentence:
-            cost += 25.0
+            cost += 26.0
         elif infos[m - 1].ends_clause and k >= 4:
-            cost += 4.5
+            cost += 5.0
         inner_gap = infos[m].word.start - infos[m - 1].word.end
         if inner_gap >= max(0.55, cfg.pause_threshold_sec * 1.8):
-            cost += 14.0
+            cost += 14.5
 
-    # Timing & reading speed awareness (soft nudge so meaning isn't broken for fixed duration)
     actual_start = infos[i].word.start
     actual_end = max(actual_start + 0.05, infos[j - 1].word.end)
     dur = actual_end - actual_start
@@ -413,25 +407,19 @@ def _cue_cost(infos: list[_WordInfo], i: int, j: int, cfg: SegmentationConfig, i
     return cost
 
 
-def segment_words_into_cues(
+def segment_words_into_cues_with_info(
     words: list[WordTiming],
     config: SegmentationConfig | None = None,
     audio_duration: float | None = None,
-) -> list[SubtitleCue]:
-    """Segment word-level timestamps into meaning-based subtitle cues via global DP boundary scoring.
-
-    Guarantees:
-    - Ideal length 4 words, strict hard maximum 5 words (or caller's stricter limit if < 4).
-    - Preserves original word sequence and exact start/end timestamps (first word start, last word end).
-    - Never creates overlapping cues or artificially shifts/pads word times.
-    - Flags cues with conflicting reading-speed or ultra-short duration for manual review.
-    """
+    *,
+    language: str | None = None,
+) -> tuple[list[SubtitleCue], str]:
+    """Segment word timings into meaningful cues via Stanza UD syntactic inference + DP boundary optimization."""
     cfg = config or SegmentationConfig()
     folded = _fold_standalone_punctuation(words)
     if not folded:
-        return []
+        return [], "empty"
 
-    # Determine ideal and hard maximum word limits strictly <= 5.
     requested = max(1, int(cfg.max_words_per_line))
     if requested < 4:
         ideal_words = requested
@@ -440,10 +428,10 @@ def segment_words_into_cues(
         ideal_words = 4
         hard_max = min(5, max(cfg.hard_max_words, 5))
 
-    infos = [_analyze_word(w) for w in folded]
+    infos, method = _run_stanza_annotations(folded, language=language)
+    use_ud = method.startswith("stanza_ud_")
     n = len(infos)
 
-    # dp[i] = minimum total cost to segment infos[i:n]; choice[i] = optimal end index j.
     inf = float("inf")
     dp = [inf] * (n + 1)
     choice = [n] * (n + 1)
@@ -452,14 +440,13 @@ def segment_words_into_cues(
     for i in range(n - 1, -1, -1):
         max_j = min(n, i + hard_max)
         for j in range(i + 1, max_j + 1):
-            c_cost = _cue_cost(infos, i, j, cfg, ideal_words)
-            b_cost = _boundary_cost(infos, j, cfg) if j < n else 0.0
+            c_cost = _cue_cost(infos, i, j, cfg, ideal_words, use_ud)
+            b_cost = _boundary_cost(infos, j, cfg, use_ud) if j < n else 0.0
             total = c_cost + b_cost + dp[j]
             if total < dp[i]:
                 dp[i] = total
                 choice[i] = j
 
-    # Reconstruct optimal cues strictly preserving word order and actual word timestamps.
     cues: list[SubtitleCue] = []
     idx = 0
     cue_num = 1
@@ -468,11 +455,9 @@ def segment_words_into_cues(
         grp_infos = infos[idx:end_idx]
         grp_words = [gi.word for gi in grp_infos]
 
-        # Exact word-level cue boundaries: first included word start -> last included word end.
         start = round(float(grp_words[0].start), 3)
         end = round(max(start + 0.05, float(grp_words[-1].end)), 3)
 
-        # Ensure non-overlapping invariant against any neighboring cue without shifting words.
         if cues and start < cues[-1].end:
             start = cues[-1].end
             if end <= start:
@@ -494,8 +479,8 @@ def segment_words_into_cues(
             flags.append(f"long_duration ({dur:.2f}s > {cfg.max_duration_sec:.2f}s)")
         if cps > cfg.max_chars_per_second + 3.0:
             flags.append(f"high_reading_speed ({cps:.1f} cps)")
-        if any(w.source == "estimated_segment_only" for w in grp_words):
-            flags.append("estimated_word_timestamps")
+        if any(w.source in ("estimated_segment_only", "segment_unaligned") for w in grp_words):
+            flags.append("unaligned_word_timestamps")
 
         cues.append(
             SubtitleCue(
@@ -510,4 +495,17 @@ def segment_words_into_cues(
         cue_num += 1
         idx = end_idx
 
+    return cues, method
+
+
+def segment_words_into_cues(
+    words: list[WordTiming],
+    config: SegmentationConfig | None = None,
+    audio_duration: float | None = None,
+    *,
+    language: str | None = None,
+) -> list[SubtitleCue]:
+    cues, _ = segment_words_into_cues_with_info(
+        words, config=config, audio_duration=audio_duration, language=language
+    )
     return cues

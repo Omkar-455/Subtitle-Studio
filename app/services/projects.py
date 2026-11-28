@@ -32,6 +32,16 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+_LEGACY_SETTINGS_KEYS = ("custom_vocab", "preserve_terminology", "use_correction")
+
+
+def _clean_legacy_settings(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    cleaned = dict(cfg or {})
+    for k in _LEGACY_SETTINGS_KEYS:
+        cleaned.pop(k, None)
+    return cleaned
+
+
 def _atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") -> None:
     """Atomically write text so partial shutdowns cannot corrupt saved metadata/subtitles."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -325,7 +335,7 @@ def create_project(
         media_relpath = ""
 
     now = _utc_now()
-    cfg = dict(settings_dict or {})
+    cfg = _clean_legacy_settings(settings_dict)
 
     with _get_conn() as conn:
         resolved_name = (project_name or "").strip() or _unique_default_name(safe_orig, conn)
@@ -430,9 +440,9 @@ def save_project_transcription_result(
             "script_mode": result.get("script_mode"),
             "source_candidate": result.get("source_candidate"),
             "comparison_mode": result.get("comparison_mode"),
-            "preserve_terminology": result.get("preserve_terminology"),
-            "use_correction": result.get("use_correction"),
-            "mixed_script_normalized": result.get("mixed_script_normalized"),
+            "punctuated_text": result.get("punctuated_text"),
+            "alignment_report": result.get("alignment_report"),
+            "punctuation_report": result.get("punctuation_report"),
             "max_words_per_line": result.get("max_words_per_line"),
             "raw_text": result.get("raw_text"),
             "indic_raw_text": result.get("indic_raw_text"),
@@ -604,7 +614,7 @@ def open_project(project_id: str, *, touch: bool = True) -> dict[str, Any]:
 
     return {
         **summary,
-        "settings": manifest.get("settings") or {},
+        "settings": _clean_legacy_settings(manifest.get("settings")),
         "max_words_per_line": manifest.get("max_words_per_line", original_transcript.get("max_words_per_line", 4)),
         "source_candidate": manifest.get("source_candidate", original_transcript.get("source_candidate", "merged")),
         "error_message": manifest.get("error_message"),
@@ -676,8 +686,8 @@ def save_project_edits(
     if max_words_per_line is not None:
         manifest["max_words_per_line"] = int(max_words_per_line)
     if settings_patch:
-        cur_settings = dict(manifest.get("settings") or {})
-        cur_settings.update(settings_patch)
+        cur_settings = _clean_legacy_settings(manifest.get("settings"))
+        cur_settings.update(_clean_legacy_settings(settings_patch))
         manifest["settings"] = cur_settings
 
     manifest["updated_at"] = now

@@ -12,6 +12,7 @@ storage/uploads/
 storage/cache/
 storage/exports/
 storage/jobs/
+storage/models/
 storage/*.db
 storage/*.db-wal
 storage/*.db-shm

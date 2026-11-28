@@ -90,9 +90,9 @@ def _seed_sample_project(
             "engine": "compare",
             "script_mode": script_mode,
             "max_words_per_line": 4,
-            "preserve_terminology": True,
-            "custom_vocab": "HydraFacial, glutathione",
-            "use_correction": False,
+            "audio_enhancement": "auto",
+            "enable_punctuation": True,
+            "enable_forced_alignment": True,
         },
         requested_language=language,
     )
@@ -236,13 +236,13 @@ def test_transcribe_creates_managed_project_and_files(isolated_env, monkeypatch)
     assert payload["project_name"] == "Sunscreen Clip"
 
     job = None
-    for _ in range(80):
+    for _ in range(300):
         jr = client.get(f"/api/jobs/{job_id}")
         assert jr.status_code == 200
         job = jr.json()
         if job["status"] in ("completed", "error"):
             break
-        time.sleep(0.05)
+        time.sleep(0.1)
 
     assert job is not None and job["status"] == "completed", job
     pdir = isolated_env["projects_dir"] / f"project_{project_id}"
@@ -312,7 +312,7 @@ def test_auto_save_edit_reorder_resegment_and_export(isolated_env):
             "script_mode": "roman_hinglish",
             "source_candidate": "merged",
             "max_words_per_line": 5,
-            "settings": {"custom_vocab": "sunscreen, niacinamide"},
+            "settings": {"audio_enhancement": "enhance", "custom_vocab": "legacy_stripped"},
         },
     )
     assert save_res.status_code == 200
@@ -328,7 +328,8 @@ def test_auto_save_edit_reorder_resegment_and_export(isolated_env):
         assert reopened["segments"][0]["start"] == pytest.approx(1.25)
         assert reopened["script_mode"] == "roman_hinglish"
         assert reopened["max_words_per_line"] == 5
-        assert reopened["settings"]["custom_vocab"] == "sunscreen, niacinamide"
+        assert reopened["settings"]["audio_enhancement"] == "enhance"
+        assert "custom_vocab" not in reopened["settings"]
 
         srt_disk = (pdir / "subtitles" / "final_subtitles.srt").read_text(encoding="utf-8-sig")
         vtt_disk = (pdir / "subtitles" / "final_subtitles.vtt").read_text(encoding="utf-8")

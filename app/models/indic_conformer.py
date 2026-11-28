@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import threading
@@ -7,13 +8,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx_asr
 import onnxruntime as ort
+from huggingface_hub import snapshot_download
 
+from app.config import MODELS_DIR
 from app.models.base import ASREngine, ProgressCallback, RawSegment, TranscriptionResult, WordTiming
-from app.services.audio import split_wav_into_chunks, wav_duration
+from app.services.audio import deduplicate_overlap_words, split_wav_into_chunks, wav_duration
 
-# Ungated MIT-licensed ONNX exports of AI4Bharat IndicConformer Hybrid CTC/RNNT Large
 INDIC_CONFORMER_REPOS: dict[str, str] = {
     "marathi": "OpenVoiceOS/ai4bharat-indicconformer-mr-onnx",
     "mr": "OpenVoiceOS/ai4bharat-indicconformer-mr-onnx",
@@ -27,97 +30,178 @@ def ctc_tokens_to_words(
     timestamps: list[float],
     offset_sec: float = 0.0,
     chunk_duration: float | None = None,
+    *,
+    token_end_timestamps: list[float] | None = None,
+    token_probs: list[float] | None = None,
+    frame_step_sec: float = 0.04,
 ) -> list[WordTiming]:
-    """Group subword CTC tokens + frame timestamps into word-level timings.
+    """Group subword CTC tokens + measured CTC emission frames into word-level timings.
 
-    IndicConformer SentencePiece vocab marks word boundaries via leading spaces (' ')
-    or SentencePiece underscore ('▁').
+    When token_end_timestamps are provided (directly from encoder frame spans), end times
+    come strictly from the last non-blank frame emitted for that token rather than a fixed +140ms guess.
     """
     if not tokens or not timestamps:
         return []
 
-    word_groups: list[tuple[str, float, float]] = []
+    end_list = token_end_timestamps if (token_end_timestamps and len(token_end_timestamps) == len(tokens)) else None
+    prob_list = token_probs if (token_probs and len(token_probs) == len(tokens)) else None
+
+    word_groups: list[tuple[str, float, float, float | None, bool]] = []
     cur_chars: list[str] = []
     cur_start: float | None = None
-    cur_last: float | None = None
+    cur_end: float | None = None
+    cur_probs: list[float] = []
+    has_measured_ends = end_list is not None
 
-    for tok, ts in zip(tokens, timestamps):
+    for idx, tok in enumerate(tokens):
         if not tok:
             continue
-        t_val = float(ts) + offset_sec
+        t_start = float(timestamps[idx]) + offset_sec
+        t_end = (float(end_list[idx]) + offset_sec) if end_list else (t_start + frame_step_sec)
         starts_new_word = tok.startswith(" ") or tok.startswith("▁")
         clean_tok = tok.lstrip(" ▁")
 
         if starts_new_word and cur_chars:
             word_text = "".join(cur_chars).strip()
-            if word_text and cur_start is not None and cur_last is not None:
-                word_groups.append((word_text, cur_start, cur_last))
+            if word_text and cur_start is not None and cur_end is not None:
+                mean_p = (sum(cur_probs) / len(cur_probs)) if cur_probs else None
+                word_groups.append((word_text, cur_start, cur_end, mean_p, has_measured_ends))
             cur_chars = []
             cur_start = None
-            cur_last = None
+            cur_end = None
+            cur_probs = []
 
         if not clean_tok:
             continue
 
         if cur_start is None:
-            cur_start = t_val
+            cur_start = t_start
         cur_chars.append(clean_tok)
-        cur_last = t_val
+        cur_end = max(cur_end or t_end, t_end)
+        if prob_list is not None:
+            cur_probs.append(float(prob_list[idx]))
 
-    if cur_chars and cur_start is not None and cur_last is not None:
+    if cur_chars and cur_start is not None and cur_end is not None:
         word_text = "".join(cur_chars).strip()
         if word_text:
-            word_groups.append((word_text, cur_start, cur_last))
+            mean_p = (sum(cur_probs) / len(cur_probs)) if cur_probs else None
+            word_groups.append((word_text, cur_start, cur_end, mean_p, has_measured_ends))
 
     words: list[WordTiming] = []
     max_end = (offset_sec + chunk_duration) if chunk_duration else None
-    for idx, (text, start, last_tok_ts) in enumerate(word_groups):
+    for idx, (text, start, measured_end, mean_p, measured) in enumerate(word_groups):
         next_start = word_groups[idx + 1][1] if idx + 1 < len(word_groups) else max_end
-        # CTC emits token timestamps at peak frame; extend naturally up to next word or +0.25s.
-        est_end = max(start + 0.08, last_tok_ts + 0.14)
+        end = max(start + frame_step_sec, measured_end)
         if next_start is not None:
-            end = min(est_end, max(start + 0.05, next_start - 0.01))
-        else:
-            end = est_end
+            end = min(end, max(start + 0.04, next_start))
         words.append(
             WordTiming(
                 start=round(start, 3),
                 end=round(end, 3),
                 text=text,
-                source="ctc",
+                probability=round(mean_p, 4) if mean_p is not None else None,
+                source="ctc_frame" if measured else "ctc",
+                raw_start=round(start, 3),
+                raw_end=round(end, 3),
+                is_estimated=True,  # CTC frame step is quantized at 40ms unless refined by forced alignment
             )
         )
     return words
 
 
+def _decode_ctc_with_frame_spans(
+    asr_core: Any,
+    wav_path: Path,
+    offset_sec: float,
+    chunk_duration: float,
+) -> tuple[str, list[WordTiming], float]:
+    """Run Conformer encoder and extract per-token frame spans (start_frame .. last_frame) from logprobs."""
+    from onnx_asr.utils import read_wav_files
+
+    waveforms, waveforms_len, _sr = read_wav_files(str(wav_path), 16_000, None)
+    features, features_len = asr_core._preprocessor(waveforms, waveforms_len)
+    encoder_out, encoder_out_lens = asr_core._encode(features, features_len)
+
+    t_len = int(encoder_out_lens[0])
+    frame_step = float(getattr(asr_core, "window_step", 0.01)) * float(getattr(asr_core, "_subsampling_factor", 8))
+    probs_frame = encoder_out[0, :t_len]  # logprobs [T, V]
+    arg_ids = np.argmax(probs_frame, axis=-1)
+    blank_idx = int(getattr(asr_core, "_blank_idx", probs_frame.shape[-1] - 1))
+    vocab = asr_core._vocab
+
+    tokens: list[str] = []
+    starts: list[float] = []
+    ends: list[float] = []
+    tok_probs: list[float] = []
+
+    i = 0
+    while i < t_len:
+        tid = int(arg_ids[i])
+        if tid == blank_idx:
+            i += 1
+            continue
+        # Repeated identical non-blank frames span the acoustic duration of this CTC emission
+        j = i
+        max_lp = float(probs_frame[j, tid])
+        while j + 1 < t_len and int(arg_ids[j + 1]) == tid:
+            j += 1
+            max_lp = max(max_lp, float(probs_frame[j, tid]))
+
+        # Also check immediate trailing frame if posterior stays non-trivial (> 0.15) before blank collapse
+        end_frame = j
+        if end_frame + 1 < t_len and int(arg_ids[end_frame + 1]) == blank_idx:
+            if float(np.exp(probs_frame[end_frame + 1, tid])) >= 0.15:
+                end_frame += 1
+
+        tokens.append(vocab[tid])
+        starts.append(i * frame_step)
+        ends.append((end_frame + 1) * frame_step)
+        tok_probs.append(float(np.exp(max_lp)))
+        i = j + 1
+
+    import re
+    raw_text = re.sub(asr_core.DECODE_SPACE_PATTERN, lambda x: " " if x.group(1) else "", "".join(tokens)).strip()
+    words = ctc_tokens_to_words(
+        tokens,
+        starts,
+        offset_sec=offset_sec,
+        chunk_duration=chunk_duration,
+        token_end_timestamps=ends,
+        token_probs=tok_probs,
+        frame_step_sec=frame_step,
+    )
+    return raw_text, words, frame_step
+
+
 class IndicConformerEngine(ASREngine):
-    """AI4Bharat IndicConformer ONNX engine (Marathi & Hindi) with CTC token timestamps."""
+    """AI4Bharat IndicConformer ONNX engine (Marathi & Hindi) with verified CUDA provider and frame spans."""
 
     engine_id = "indic_conformer"
     display_name = "AI4Bharat IndicConformer (ONNX)"
 
-    def __init__(self, *, quantization: str = "int8") -> None:
-        self.quantization = quantization
+    def __init__(self, *, device: str = "cuda", quantization: str | None = None) -> None:
+        self.requested_device = device
+        # On CUDA, fp32 (quantization=None) executes natively on CUDAExecutionProvider (int8 uses CPU ConvInteger ops).
+        self.quantization = None if (quantization is None and device == "cuda") else (quantization or "int8")
         self._lock = threading.Lock()
         self._models: dict[str, Any] = {}
+        self._active_providers: dict[str, list[str]] = {}
         self._provider: str = "CPUExecutionProvider"
 
-    def _select_provider(self) -> list[str]:
-        avail = ort.get_available_providers()
-        if "CUDAExecutionProvider" in avail:
-            self._provider = "CUDAExecutionProvider"
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        self._provider = "CPUExecutionProvider"
-        return ["CPUExecutionProvider"]
+    def _local_model_dir(self, language: str) -> Path:
+        code = "mr" if language in ("marathi", "mr") else "hi"
+        return MODELS_DIR / f"indicconformer-{code}-onnx"
 
     def is_loaded(self, language: str | None = None) -> bool:
         if language:
-            return language in self._models
+            repo = INDIC_CONFORMER_REPOS.get(language, language)
+            return repo in self._models
         return bool(self._models)
 
     def unload(self) -> None:
         with self._lock:
             self._models.clear()
+            self._active_providers.clear()
 
     def load_for_language(self, language: str) -> tuple[Any, float]:
         repo = INDIC_CONFORMER_REPOS.get(language)
@@ -131,12 +215,54 @@ class IndicConformerEngine(ASREngine):
 
             os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
             t0 = time.perf_counter()
-            providers = self._select_provider()
-            quant = self.quantization if self.quantization in ("int8", None) else None
-            adapter = onnx_asr.load_model(repo, quantization=quant, providers=providers)
-            ts_adapter = adapter.with_timestamps()
-            self._models[repo] = ts_adapter
-            return ts_adapter, time.perf_counter() - t0
+
+            local_dir = self._local_model_dir(language)
+            avail = ort.get_available_providers()
+            use_cuda = self.requested_device == "cuda" and "CUDAExecutionProvider" in avail
+
+            if use_cuda and self.quantization is None:
+                patterns = ["config.json", "vocab.txt", "model.onnx", "model.onnx_data"]
+            else:
+                patterns = ["config.json", "vocab.txt", "model.int8.onnx"]
+
+            if not (local_dir / "vocab.txt").exists() or not any((local_dir / f).exists() for f in ("model.onnx", "model.int8.onnx")):
+                snapshot_download(repo, local_dir=str(local_dir), allow_patterns=patterns)
+
+            use_fp32 = use_cuda and (local_dir / "model.onnx").exists()
+            quant = None if use_fp32 else "int8"
+            if use_cuda and use_fp32:
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                provider_opts: list[dict[str, Any]] = [
+                    {
+                        "arena_extend_strategy": "kSameAsRequested",
+                        "cudnn_conv_algo_search": "HEURISTIC",
+                        "cudnn_conv_use_max_workspace": "0",
+                    },
+                    {},
+                ]
+            else:
+                providers = ["CPUExecutionProvider"]
+                provider_opts = [{}]
+
+            so = ort.SessionOptions()
+            so.enable_mem_pattern = False
+            so.enable_cpu_mem_arena = False
+
+            adapter = onnx_asr.load_model(
+                "nemo-conformer-ctc",
+                path=str(local_dir),
+                quantization=quant,
+                sess_options=so,
+                providers=providers,
+                provider_options=provider_opts,
+                preprocessor_config={"providers": ["CPUExecutionProvider"]},
+                resampler_config={"providers": ["CPUExecutionProvider"]},
+            )
+            active = adapter.asr._model.get_providers()
+            self._active_providers[repo] = active
+            self._provider = active[0] if active else "CPUExecutionProvider"
+            self._models[repo] = adapter
+            return adapter, time.perf_counter() - t0
 
     def load(self) -> float:
         _, dt = self.load_for_language("marathi")
@@ -147,30 +273,33 @@ class IndicConformerEngine(ASREngine):
         audio_path: Path,
         *,
         language: str = "marathi",
-        script_mode: str = "native",
+        script_mode: str = "marathi_native",
         beam_size: int = 5,
         vad_filter: bool = True,
-        vad_min_silence_ms: int = 500,
-        vad_speech_pad_ms: int = 400,
+        vad_min_silence_ms: int = 550,
+        vad_speech_pad_ms: int = 600,
         chunk_length_sec: int = 0,
-        custom_vocab: list[str] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscriptionResult:
+        _ = (script_mode, beam_size, vad_filter, vad_min_silence_ms, vad_speech_pad_ms)
         repo = INDIC_CONFORMER_REPOS.get(language)
         if not repo:
             raise RuntimeError(
-                f"IndicConformer engine supports 'marathi' and 'hindi'. Got '{language}'. "
-                "Use Whisper Large-v3 for English, Hinglish, or Auto-Detect."
+                f"IndicConformer engine supports 'marathi' and 'hindi'. Got '{language}'."
             )
 
-        ts_model, load_sec = self.load_for_language(language)
+        adapter, load_sec = self.load_for_language(language)
+        active_providers = self._active_providers.get(repo, ["CPUExecutionProvider"])
+        actual_provider = active_providers[0] if active_providers else "CPUExecutionProvider"
+        is_cuda = "CUDA" in actual_provider
         total_duration = wav_duration(audio_path)
 
-        # Conformer attention scales quadratically; process recordings >45s in 30s chunks safely.
-        effective_chunk = chunk_length_sec if chunk_length_sec > 0 else (30 if total_duration > 48 else 0)
+        # Keep Conformer chunks <= 18s (with overlap) so 4GB CUDA BFCArena never fragments or OOMs
+        effective_chunk = chunk_length_sec if chunk_length_sec > 0 else (15 if total_duration > 20.0 else 0)
 
         all_words: list[WordTiming] = []
         raw_segments: list[RawSegment] = []
+        frame_step_sec = 0.04
 
         t0 = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="indic_chunks_") as tmp_dir:
@@ -179,21 +308,24 @@ class IndicConformerEngine(ASREngine):
                 total_duration=total_duration,
                 chunk_length_sec=effective_chunk,
                 work_dir=Path(tmp_dir),
+                overlap_sec=0.75,
             )
             for idx, chunk in enumerate(chunks):
                 if progress_cb:
                     pct = 25.0 + 60.0 * (idx / max(1, len(chunks)))
-                    progress_cb(pct, f"Running IndicConformer CTC ({idx + 1}/{len(chunks)})")
+                    progress_cb(pct, f"Running IndicConformer ({actual_provider}) chunk {idx + 1}/{len(chunks)}")
 
-                res = ts_model.recognize(str(chunk.path))
-                chunk_words = ctc_tokens_to_words(
-                    list(res.tokens),
-                    list(res.timestamps),
+                chunk_text, chunk_words, frame_step_sec = _decode_ctc_with_frame_spans(
+                    adapter.asr,
+                    chunk.path,
                     offset_sec=chunk.offset_sec,
                     chunk_duration=chunk.duration_sec,
                 )
-                all_words.extend(chunk_words)
-                chunk_text = (res.text or "").strip()
+                if idx == 0:
+                    all_words.extend(chunk_words)
+                else:
+                    all_words = deduplicate_overlap_words(all_words, chunk_words, boundary_sec=chunk.core_start_sec)
+
                 if chunk_text:
                     raw_segments.append(
                         RawSegment(
@@ -205,14 +337,21 @@ class IndicConformerEngine(ASREngine):
                     )
 
         transcribe_sec = time.perf_counter() - t0
-        raw_text = " ".join(s.text for s in raw_segments if s.text).strip()
+        raw_text = " ".join(w.text for w in all_words).strip()
         lang_code = "mr" if language in ("marathi", "mr") else "hi"
+
+        limitations = [
+            f"IndicConformer outputs native Devanagari without native punctuation; CTC token frames quantized at {int(round(frame_step_sec * 1000))}ms.",
+            f"Verified active ONNX Runtime provider: {actual_provider} (requested: {self.requested_device}).",
+        ]
+        if self.requested_device == "cuda" and not is_cuda:
+            limitations.append("WARNING: CUDAExecutionProvider fallback occurred; running on CPUExecutionProvider.")
 
         return TranscriptionResult(
             engine=self.engine_id,
-            model_name=f"{repo} ({self.quantization or 'fp32'})",
-            device="cuda" if "CUDA" in self._provider else "cpu",
-            compute_type=self.quantization or "fp32",
+            model_name=f"{repo} ({'fp32' if is_cuda else 'int8'})",
+            device="cuda" if is_cuda else "cpu",
+            compute_type="fp32" if is_cuda else "int8",
             language=lang_code,
             language_probability=1.0,
             duration=total_duration,
@@ -220,21 +359,26 @@ class IndicConformerEngine(ASREngine):
             segments=raw_segments,
             words=all_words,
             alignment_method="indic_conformer_ctc_frames",
-            alignment_limitations=[
-                "IndicConformer outputs native Devanagari only (English loanwords are transliterated phonetically) and emits no punctuation.",
-                f"ONNX Runtime provider active: {self._provider}.",
-            ],
+            alignment_limitations=limitations,
             model_load_sec=load_sec,
             transcribe_sec=transcribe_sec,
-            metadata={"repo": repo, "onnx_provider": self._provider},
+            metadata={
+                "repo": repo,
+                "onnx_provider": actual_provider,
+                "active_providers": active_providers,
+                "frame_step_sec": frame_step_sec,
+                "chunk_overlap_sec": 0.75 if len(chunks) > 1 else 0.0,
+            },
         )
 
     def info(self) -> dict[str, Any]:
+        is_cuda = "CUDA" in self._provider
         return {
             "engine": self.engine_id,
             "display_name": self.display_name,
             "model_name": "ai4bharat/indicconformer-onnx (mr/hi)",
-            "device": "cuda" if "CUDA" in self._provider else "cpu",
-            "compute_type": self.quantization or "fp32",
+            "device": "cuda" if is_cuda else "cpu",
+            "onnx_provider": self._provider,
+            "compute_type": "fp32" if is_cuda else "int8",
             "loaded": self.is_loaded(),
         }

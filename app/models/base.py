@@ -1,29 +1,41 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 
 @dataclass
 class WordTiming:
-    """Single recognized word with verified start and end timestamps (seconds)."""
+    """Single recognized word with verified timestamps and provenance."""
 
     start: float
     end: float
     text: str
     probability: float | None = None
-    source: str = "asr"  # "asr" | "ctc" | "estimated_segment_only"
+    source: str = "asr"  # "asr" | "ctc_frame" | "mms_forced_align" | "segment_unaligned" | "user_edited"
+    raw_start: float | None = None
+    raw_end: float | None = None
+    correction_reason: str | None = None
+    is_estimated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "start": round(float(self.start), 3),
             "end": round(float(self.end), 3),
             "text": self.text,
             "probability": round(float(self.probability), 4) if self.probability is not None else None,
             "source": self.source,
+            "is_estimated": bool(self.is_estimated),
         }
+        if self.raw_start is not None:
+            payload["raw_start"] = round(float(self.raw_start), 3)
+        if self.raw_end is not None:
+            payload["raw_end"] = round(float(self.raw_end), 3)
+        if self.correction_reason:
+            payload["correction_reason"] = self.correction_reason
+        return payload
 
 
 @dataclass
@@ -36,6 +48,7 @@ class RawSegment:
     words: list[WordTiming] = field(default_factory=list)
     avg_logprob: float | None = None
     no_speech_prob: float | None = None
+    word_timing_available: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,6 +57,7 @@ class RawSegment:
             "text": self.text,
             "avg_logprob": round(float(self.avg_logprob), 4) if self.avg_logprob is not None else None,
             "no_speech_prob": round(float(self.no_speech_prob), 4) if self.no_speech_prob is not None else None,
+            "word_timing_available": self.word_timing_available,
         }
 
 
@@ -99,22 +113,29 @@ class ASREngine(ABC):
         """Load model weights if not already cached. Returns load duration in seconds."""
 
     @abstractmethod
+    def is_loaded(self) -> bool:
+        """Whether weights are currently resident in memory."""
+
+    @abstractmethod
+    def unload(self) -> None:
+        """Release model weights from memory/VRAM."""
+
+    @abstractmethod
     def transcribe(
         self,
         audio_path: Path,
         *,
         language: str = "auto",
-        script_mode: str = "native",
+        script_mode: str = "marathi_native",
         beam_size: int = 5,
         vad_filter: bool = True,
-        vad_min_silence_ms: int = 500,
-        vad_speech_pad_ms: int = 400,
+        vad_min_silence_ms: int = 550,
+        vad_speech_pad_ms: int = 600,
         chunk_length_sec: int = 0,
-        custom_vocab: list[str] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscriptionResult:
-        """Run speech recognition on a 16kHz mono WAV file."""
+        """Run speech recognition and return structured words, segments, and diagnostics."""
 
     @abstractmethod
     def info(self) -> dict[str, Any]:
-        """Return runtime status, model name, device, and compute type."""
+        """Return model metadata and load status."""

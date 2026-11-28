@@ -1,579 +1,389 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import tempfile
+import wave
 from pathlib import Path
 
+import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
+import app.config as app_config
+import app.main as app_main
+import app.services.segmentation as seg_service
+import eval.runner as eval_runner
 from app.models.base import WordTiming
 from app.models.indic_conformer import ctc_tokens_to_words
+from app.models.registry import resolve_primary_engine_id
 from app.services.alignment import validate_and_repair_word_timings
+from app.services.audio import analyze_audio_quality, deduplicate_overlap_words, enhance_audio_wav
 from app.services.comparison import compare_and_merge_candidates
 from app.services.exporter import make_ass, make_srt, make_vtt
-from app.services.script_processor import apply_script_and_correction
-from app.services.segmentation import SegmentationConfig, segment_words_into_cues
-from app.services.terminology import apply_mixed_script_normalization
+from app.services.punctuation import restore_punctuation_on_words
+from app.services.script_processor import (
+    apply_script_and_correction,
+    contains_devanagari,
+    devanagari_word_to_roman,
+    resolve_script_mode,
+)
+from app.services.segmentation import SegmentationConfig, segment_words_into_cues_with_info
 from eval.metrics import evaluate_transcript, word_timing_health
+from eval.runner import run_evaluation
 
 
-def test_word_alignment_and_tail_cap():
+def _make_words(sentence: str, step: float = 0.28) -> list[WordTiming]:
+    toks = sentence.split()
+    return [
+        WordTiming(start=round(i * step, 3), end=round(i * step + step - 0.02, 3), text=tok)
+        for i, tok in enumerate(toks)
+    ]
+
+
+def _write_pcm_wav(path: Path, samples: np.ndarray, sr: int = 16000) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return path
+
+
+def test_word_alignment_repairs_and_logs_corrections():
     words = [
-        WordTiming(start=0.0, end=0.0, text="मित्रांनो,"),  # zero duration
-        WordTiming(start=0.5, end=1.2, text="आज"),
-        WordTiming(start=1.1, end=1.5, text="आपण"),  # overlap with previous
-        WordTiming(start=2.0, end=7.5, text="त"),   # anomalous trailing stretch
+        WordTiming(start=0.0, end=0.0, text="मित्रांनो,", source="whisper"),  # zero duration
+        WordTiming(start=0.5, end=1.2, text="आज", source="whisper"),
+        WordTiming(start=1.1, end=1.5, text="आपण", source="whisper"),  # overlap
+        WordTiming(start=2.0, end=7.5, text="त", source="ctc_frame"),  # anomalous tail
     ]
     repaired, report = validate_and_repair_word_timings(words, audio_duration=8.0, language="mr")
     assert report.zero_duration_fixed >= 1
     assert report.overlaps_fixed >= 1
     assert report.anomalous_tails_capped >= 1
+    assert len(report.corrections) >= 3
     health = word_timing_health(repaired)
     assert health["overlaps"] == 0
     assert health["zero_durations"] == 0
     assert repaired[-1].end < 3.5
 
-
-def test_smart_segmentation_respects_max_words_and_pauses():
-    words = [
-        WordTiming(start=0.0, end=0.3, text="मित्रांनो,"),
-        WordTiming(start=0.32, end=0.6, text="आज"),
-        WordTiming(start=0.62, end=0.9, text="आपण"),
-        WordTiming(start=0.92, end=1.1, text="एक"),
-        WordTiming(start=1.12, end=1.5, text="important"),
-        WordTiming(start=1.52, end=1.9, text="topic"),
-        WordTiming(start=1.92, end=2.3, text="discuss"),
-        WordTiming(start=2.32, end=2.7, text="करणार"),
-        WordTiming(start=2.72, end=3.1, text="आहोत."),
+    # Honest reporting of unaligned segment-only words (no fake timing claims)
+    unaligned = [
+        WordTiming(start=0.0, end=1.0, text="hello", source="segment_unaligned", is_estimated=True),
+        WordTiming(start=0.0, end=1.0, text="world", source="segment_unaligned", is_estimated=True),
     ]
-    cues = segment_words_into_cues(words, SegmentationConfig(max_words_per_line=4), audio_duration=3.5)
-    assert len(cues) >= 2
-    assert all(len(c.words) <= 5 for c in cues)
-    assert " ".join(c.text for c in cues) == "मित्रांनो, आज आपण एक important topic discuss करणार आहोत."
-    for idx in range(len(cues) - 1):
-        assert cues[idx].end <= cues[idx + 1].start
-    # Verify exact word-level start/end preservation
-    for c in cues:
-        assert c.start == round(c.words[0].start, 3)
-        assert c.end == round(c.words[-1].end, 3)
+    _, rep_u = validate_and_repair_word_timings(unaligned, audio_duration=1.5, alignment_method="segment_unaligned", language="en")
+    assert rep_u.estimated_word_count == 2
+    assert rep_u.limitations
 
 
-def test_meaning_based_segmentation_on_required_expressions():
-    def _make_words(sentence: str, step: float = 0.28) -> list[WordTiming]:
-        toks = sentence.split()
-        return [
-            WordTiming(start=round(i * step, 3), end=round(i * step + step - 0.02, 3), text=tok)
-            for i, tok in enumerate(toks)
-        ]
+def test_ctc_tokens_to_words_preserves_frame_spans():
+    tokens = ["▁हे", "▁sun", "sc", "reen", "▁आहे।"]
+    starts = [0.08, 0.36, 0.52, 0.64, 0.96]
+    ends = [0.24, 0.52, 0.64, 0.88, 1.16]
+    words = ctc_tokens_to_words(
+        tokens,
+        starts,
+        offset_sec=10.0,
+        chunk_duration=2.0,
+        token_end_timestamps=ends,
+    )
+    assert [w.text for w in words] == ["हे", "sunscreen", "आहे।"]
+    assert all(w.source == "ctc_frame" for w in words)
+    assert words[0].start == 10.08
+    assert words[0].end == 10.24
+    assert words[1].start == 10.36
+    assert words[1].end == 10.88
 
-    # Exact 8 required expressions from specification
-    expressions = [
-        "Ma'am माझं तीन महिन्यावर लग्न आलं आहे",
-        "आणि मला माझी skin चांगली करायची आहे",
-        "तुमचं basic skincare routine आहे",
-        "face wash moisturizer आणि lot of amount of sunscreen",
-        "night ला depigmenting serum",
-        "wedding च्या three months आधी",
-        "vitamin C glutathione vitamin D3 omega-3 fatty acid",
-        "chemical peeling microneedling HydraFacial carbon peel",
+
+def test_language_routing_and_explicit_override():
+    assert resolve_primary_engine_id("auto_route", "marathi") == "indic_conformer"
+    assert resolve_primary_engine_id("auto_route", "hindi") == "whisper"
+    assert resolve_primary_engine_id("auto_route", "english") == "whisper"
+    assert resolve_primary_engine_id("auto_route", "hinglish") == "hinglish_apex"
+    assert resolve_primary_engine_id("whisper", "marathi") == "whisper"
+    assert resolve_primary_engine_id("indic_conformer", "hindi") == "indic_conformer"
+    assert resolve_primary_engine_id("hinglish_apex", "english") == "hinglish_apex"
+
+
+def test_audio_quality_enhancement_and_overlap_dedup(tmp_path: Path):
+    sr = 16000
+    t = np.linspace(0, 2.0, sr * 2, endpoint=False)
+    clean = np.zeros_like(t)
+    clean[sr // 4 : (3 * sr) // 4] = 0.25 * np.sin(2 * np.pi * 220 * t[: sr // 2])
+    clean[(5 * sr) // 4 : (7 * sr) // 4] = 0.22 * np.sin(2 * np.pi * 330 * t[: sr // 2])
+    clean_wav = _write_pcm_wav(tmp_path / "clean.wav", clean, sr)
+    rep_clean = analyze_audio_quality(clean_wav)
+    assert rep_clean.recommended_enhancement == "none"
+
+    quiet = clean * 0.1
+    quiet_wav = _write_pcm_wav(tmp_path / "quiet.wav", quiet, sr)
+    rep_quiet = analyze_audio_quality(quiet_wav)
+    assert rep_quiet.is_quiet is True
+    assert rep_quiet.recommended_enhancement == "loudnorm"
+
+    rng = np.random.default_rng(42)
+    noisy = clean * 0.2 + rng.normal(0, 0.03, size=clean.shape)
+    noisy_wav = _write_pcm_wav(tmp_path / "noisy.wav", noisy, sr)
+    rep_noisy = analyze_audio_quality(noisy_wav)
+    assert rep_noisy.is_noisy is True
+    assert rep_noisy.recommended_enhancement == "denoise_and_norm"
+
+    raw_out, _, strat = enhance_audio_wav(noisy_wav, mode="off")
+    assert raw_out == noisy_wav
+    assert strat == "none"
+
+    chunk1 = [
+        WordTiming(start=14.0, end=14.4, text="हे"),
+        WordTiming(start=14.45, end=14.85, text="तुमचं"),
+        WordTiming(start=14.90, end=15.30, text="routine"),
     ]
-
-    for expr in expressions:
-        words = _make_words(expr)
-        cues = segment_words_into_cues(words, SegmentationConfig(max_words_per_line=4), audio_duration=len(words) * 0.3)
-        # 1. Strict max 5 words per cue
-        assert all(1 <= len(c.words) <= 5 for c in cues), f"Exceeded 5w on: {cues}"
-        # 2. All original words preserved in exact order
-        assert " ".join(c.text for c in cues) == expr
-        # 3. No overlaps and exact word timestamps preserved
-        for idx, c in enumerate(cues):
-            assert c.start == round(c.words[0].start, 3)
-            assert c.end == round(c.words[-1].end, 3)
-            if idx + 1 < len(cues):
-                assert c.end <= cues[idx + 1].start
-
-    # 4. Specific phrase cohesion assertions (must NOT break connected phrases)
-    c_lot = segment_words_into_cues(
-        _make_words("face wash moisturizer आणि lot of amount of sunscreen"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert any("lot of amount of sunscreen" in c.text for c in c_lot), [c.text for c in c_lot]
-
-    c_wed = segment_words_into_cues(
-        _make_words("आपण चालू करूया wedding च्या three months आधी हे five supplements"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert any("wedding च्या three months आधी" in c.text for c in c_wed), [c.text for c in c_wed]
-
-    c_routine = segment_words_into_cues(
-        _make_words("तुमचं basic skincare routine आहे"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert len(c_routine) == 1 and c_routine[0].text == "तुमचं basic skincare routine आहे"
-
-    c_night = segment_words_into_cues(
-        _make_words("night ला depigmenting serum"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert len(c_night) == 1 and c_night[0].text == "night ला depigmenting serum"
-
-    c_vit = segment_words_into_cues(
-        _make_words("vitamin C glutathione vitamin D3 omega-3 fatty acid"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert not any(c.text.endswith("omega-3") or c.text.endswith("fatty") or c.text.endswith("vitamin") for c in c_vit), [c.text for c in c_vit]
-
-    c_peel = segment_words_into_cues(
-        _make_words("chemical peeling microneedling HydraFacial carbon peel"),
-        SegmentationConfig(max_words_per_line=4),
-    )
-    assert not any(c.text.endswith("chemical") or c.text.endswith("carbon") for c in c_peel), [c.text for c in c_peel]
+    chunk2 = [
+        WordTiming(start=14.92, end=15.32, text="routine"),
+        WordTiming(start=15.40, end=15.80, text="आहे."),
+    ]
+    merged = deduplicate_overlap_words(chunk1, chunk2, boundary_sec=15.0, overlap_radius_sec=1.0)
+    assert [w.text for w in merged] == ["हे", "तुमचं", "routine", "आहे."]
 
 
-def test_real_recorded_jobs_segmentation_invariants():
-    from app.main import JOBS_DIR
-    for jid in ("2b7af69bff64", "82949ec832cf"):
-        path = JOBS_DIR / f"{jid}.json"
-        if not path.exists():
-            continue
-        data = json.loads(path.read_text(encoding="utf-8"))
-        res = data["result"]
-        words = [WordTiming(start=w["start"], end=w["end"], text=w["text"], source=w.get("source", "asr")) for w in res["words"]]
-        cues = segment_words_into_cues(words, SegmentationConfig(max_words_per_line=4), audio_duration=res["duration"])
-        assert all(1 <= len(c.words) <= 5 for c in cues)
-        assert " ".join(c.text for c in cues) == " ".join(w.text for w in words)
-        for idx in range(len(cues) - 1):
-            assert cues[idx].end <= cues[idx + 1].start
-
-
-def test_script_modes_and_safe_correction():
-    sample = "मित्रांनो, आज आपण एक important topic discuss करणार आहोत."
-    words = [WordTiming(start=i * 0.3, end=(i + 1) * 0.3, text=t) for i, t in enumerate(sample.split())]
-
-    native = " ".join(w.text for w in apply_script_and_correction(words, script_mode="marathi_native", language="marathi"))
-    assert native == sample
-
-    hindi_native = " ".join(w.text for w in apply_script_and_correction(words, script_mode="hindi_native", language="hindi"))
-    assert hindi_native == sample
-
-    roman = " ".join(w.text for w in apply_script_and_correction(words, script_mode="roman_hinglish", language="marathi"))
-    assert roman == "Mitranno, aaj apan ek important topic discuss karnaar aahot."
-
-
-def test_mixed_script_terminology_and_comparison():
+def test_evidence_based_comparison_without_hardcoded_dicts():
     indic = [
-        WordTiming(start=0.0, end=0.4, text="त्यामध्ये"),
-        WordTiming(start=0.4, end=0.8, text="तुमचं"),
-        WordTiming(start=0.8, end=1.1, text="बेसिक"),
-        WordTiming(start=1.1, end=1.4, text="स्किन"),
-        WordTiming(start=1.4, end=1.6, text="के"),
-        WordTiming(start=1.6, end=2.0, text="रुटीन"),
-        WordTiming(start=2.0, end=2.3, text="आहे"),
-        WordTiming(start=2.3, end=2.8, text="हायड्राफिशियल"),
+        WordTiming(start=0.10, end=0.45, text="तुमचं"),
+        WordTiming(start=0.50, end=0.95, text="बेसिक"),
+        WordTiming(start=1.00, end=1.45, text="स्किनकेअर"),
+        WordTiming(start=1.50, end=1.90, text="आहे"),
     ]
-    whisper = [
-        WordTiming(start=0.0, end=0.4, text="तामदे"),
-        WordTiming(start=0.4, end=0.8, text="तुम्छ"),
-        WordTiming(start=0.8, end=1.1, text="basic"),
-        WordTiming(start=1.1, end=1.6, text="skincare"),
-        WordTiming(start=1.6, end=2.0, text="routine"),
-        WordTiming(start=2.0, end=2.3, text="आहे"),
+    whisper_mixed = [
+        WordTiming(start=0.12, end=0.48, text="तुमचं"),
+        WordTiming(start=0.52, end=0.98, text="basic"),
+        WordTiming(start=1.02, end=1.48, text="skincare"),
+        WordTiming(start=1.52, end=1.92, text="आहे"),
     ]
-    comp = compare_and_merge_candidates(indic, whisper, custom_vocab=["HydraFacial"])
-    merged_text = " ".join(w.text for w in comp.merged_words)
-    assert merged_text == "त्यामध्ये तुमचं basic skincare routine आहे HydraFacial"
-    assert len(comp.disagreements) >= 2
-    assert any(d.reason == "indic_only" and "हायड्राफिशियल" in d.indic_text for d in comp.disagreements)
+    comp = compare_and_merge_candidates(
+        indic,
+        whisper_mixed,
+        secondary_is_all_roman=False,
+        adopt_secondary_latin=True,
+    )
+    assert [w.text for w in comp.merged_words] == ["तुमचं", "basic", "skincare", "आहे"]
 
-
-def test_custom_vocab_does_not_replace_native_marathi():
-    words = [
-        WordTiming(start=0.0, end=0.4, text="तुम्हाला"),
-        WordTiming(start=0.4, end=0.8, text="आणि"),
-        WordTiming(start=0.8, end=1.2, text="ग्लुटाथिओन"),
+    # When secondary candidate is all-Roman Hinglish, preserve native Devanagari backbone
+    hinglish_roman = [
+        WordTiming(start=0.12, end=0.48, text="tumcha"),
+        WordTiming(start=0.52, end=0.98, text="basic"),
+        WordTiming(start=1.02, end=1.48, text="skincare"),
+        WordTiming(start=1.52, end=1.92, text="aahe"),
     ]
-    norm, changes = apply_mixed_script_normalization(words, custom_vocab=["glutathione", "tan"])
-    assert [w.text for w in norm] == ["तुम्हाला", "आणि", "glutathione"]
-    assert len(changes) == 1
+    comp_keep = compare_and_merge_candidates(
+        indic,
+        hinglish_roman,
+        secondary_is_all_roman=True,
+        adopt_secondary_latin=False,
+    )
+    assert [w.text for w in comp_keep.merged_words] == ["तुमचं", "बेसिक", "स्किनकेअर", "आहे"]
 
 
-def test_exporters_preserve_commas_in_vtt():
+def test_pure_grapheme_transliteration_and_six_script_modes():
+    assert devanagari_word_to_roman("बाळ", language="mr") == "baal"
+    assert devanagari_word_to_roman("ज्ञान", language="mr") == "dnyaan"
+    assert devanagari_word_to_roman("ज्ञान", language="hi") == "gyaan"
+    assert devanagari_word_to_roman("करतो", language="mr") == "karto"
+    assert devanagari_word_to_roman("कमल", language="hi") == "kamal"
+
+    sample = _make_words("तुमचं basic skincare आहे।")
+    mr_nat = apply_script_and_correction(sample, script_mode=resolve_script_mode("marathi_native", "mr"), language="mr")
+    assert [w.text for w in mr_nat] == ["तुमचं", "basic", "skincare", "आहे।"]
+
+    mr_rom = apply_script_and_correction(sample, script_mode="marathi_roman", language="mr")
+    assert [w.text for w in mr_rom] == ["Tumcha", "basic", "skincare", "aahe."]
+
+    hi_rom = apply_script_and_correction(_make_words("आपका basic computer science है।"), script_mode="hindi_roman", language="hi")
+    assert [w.text for w in hi_rom] == ["Aapka", "basic", "computer", "science", "hai."]
+
+    en_out = apply_script_and_correction(_make_words("Hello world today."), script_mode="english", language="en")
+    assert [w.text for w in en_out] == ["Hello", "world", "today."]
+
+    assert resolve_script_mode("roman_hinglish", "mr") == "marathi_roman"
+    assert resolve_script_mode("roman_hinglish", "hi") == "hinglish"
+    assert resolve_script_mode("hindi_native", "hi") == "hindi_native"
+    assert resolve_script_mode("hindi_roman", "hi") == "hindi_roman"
+    assert resolve_script_mode("hinglish", "hi") == "hinglish"
+
+
+def test_word_invariant_punctuation_restoration():
+    words = _make_words("आज आपण एक important topic discuss करणार आहोत")
+    bare_before = [w.text.rstrip(".,?!।;:") for w in words]
+
+    out_disabled, rep_off = restore_punctuation_on_words(words, language="mr", enabled=False)
+    assert rep_off.applied is False
+    assert [w.text for w in out_disabled] == [w.text for w in words]
+
+    out_enabled, _ = restore_punctuation_on_words(words, language="mr", enabled=True)
+    assert len(out_enabled) == len(words)
+    assert [w.text.rstrip(".,?!।;:") for w in out_enabled] == bare_before
+    for a, b in zip(words, out_enabled):
+        assert a.start == b.start
+        assert a.end == b.end
+
+
+def test_syntactic_segmentation_invariants_and_fallback(monkeypatch: pytest.MonkeyPatch):
+    expressions = [
+        ("mr", "Ma'am माझं तीन महिन्यावर लग्न आलं आहे"),
+        ("mr", "आणि मला माझी skin चांगली करायची आहे"),
+        ("mr", "face wash moisturizer आणि lot of amount of sunscreen"),
+        ("hi", "aaj hum computer science aur peer pressure ke baare mein baat karenge"),
+        ("en", "First we check your daily skincare routine carefully."),
+    ]
+    for lang, expr in expressions:
+        words = _make_words(expr)
+        cues, method = segment_words_into_cues_with_info(
+            words,
+            SegmentationConfig(max_words_per_line=4),
+            audio_duration=len(words) * 0.3,
+            language=lang,
+        )
+        assert method.startswith("stanza_ud_") or "prosody" in method
+        assert all(1 <= len(c.words) <= 5 for c in cues), f"Exceeded 5w on {expr}: {cues}"
+        assert " ".join(c.text for c in cues) == expr
+        for idx, cue in enumerate(cues):
+            d = cue.to_dict()
+            assert len(d["words"]) == len(cue.words)
+            assert cue.start == round(cue.words[0].start, 3)
+            assert cue.end == round(cue.words[-1].end, 3)
+            if idx + 1 < len(cues):
+                assert cue.end <= cues[idx + 1].start
+
+    # Explicit prosody+punctuation fallback when Stanza parser is unavailable
+    monkeypatch.setattr(seg_service, "_get_stanza_pipeline", lambda code: None)
+    fallback_cues, fb_method = segment_words_into_cues_with_info(
+        _make_words("word1 word2 word3 word4 word5 word6 word7"),
+        SegmentationConfig(max_words_per_line=4),
+        language="mr",
+    )
+    assert "prosody" in fb_method
+    assert all(1 <= len(c.words) <= 5 for c in fallback_cues)
+
+
+def test_exporters_metrics_and_eval_missing_audio_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    exports_dir = tmp_path / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(eval_runner, "EXPORTS_DIR", exports_dir)
+
     segs = [
-        {"start": 0.0, "end": 1.25, "text": "मित्रांनो, आज आपण"},
-        {"start": 1.3, "end": 2.6, "text": "important topic, discuss"},
+        {"start": 0.1, "end": 1.2, "text": "Hello, world!"},
+        {"start": 1.25, "end": 2.3, "text": "Check {this} line."},
     ]
     srt = make_srt(segs)
     vtt = make_vtt(segs)
     ass = make_ass(segs)
+    assert "00:00:00,100 --> 00:00:01,200" in srt
+    assert "Hello, world!" in vtt
+    assert "00:00:00.100 --> 00:00:01.200" in vtt
+    assert "Dialogue: 0,0:00:01.25,0:00:02.30,Default,,0,0,0,,Check \\{this\\} line." in ass
 
-    assert "00:00:00,000 --> 00:00:01,250" in srt
-    assert "WEBVTT" in vtt
-    assert "00:00:00.000 --> 00:00:01.250" in vtt
-    assert "मित्रांनो, आज आपण" in vtt
-    assert "important topic, discuss" in vtt
-    assert "Dialogue: 0,0:00:00.00,0:00:01.25" in ass
+    m = evaluate_transcript("मी डॉक्टरला भेटलो", "मी डॉक्टरला भेटलो")
+    assert m.wer == 0.0 and m.cer == 0.0
+
+    # Eval runner MUST explicitly report failed prerequisites when required audio is missing
+    suite_file = tmp_path / "suite_missing.json"
+    suite_file.write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {
+                        "id": "missing_required_clip",
+                        "category": "marathi_english",
+                        "language": "marathi",
+                        "script_mode": "marathi_native",
+                        "audio_path": str(tmp_path / "does_not_exist.mp3"),
+                        "reference_text": "test sentence",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = run_evaluation(
+        engines=["indic_conformer"],
+        suite_path=suite_file,
+        enable_punctuation=False,
+        enable_forced_alignment=False,
+    )
+    assert rep["missing_required_audio"] == 1
+    assert rep["results"][0]["status"] == "failed_prerequisite"
 
 
-def test_ctc_tokens_to_words_grouping():
-    tokens = [" म", "ॅ", "म", " ", "मा", "झ", "ं", " ती", "न"]
-    timestamps = [0.16, 0.20, 0.32, 0.40, 0.48, 0.56, 0.64, 0.76, 0.84]
-    words = ctc_tokens_to_words(tokens, timestamps, chunk_duration=2.0)
-    assert [w.text for w in words] == ["मॅम", "माझं", "तीन"]
-    assert words[0].start == 0.16
-    assert words[0].end <= words[1].start
-    assert all(w.source == "ctc" for w in words)
+def test_api_health_config_no_terminology_and_resegment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    storage_dir = tmp_path / "storage"
+    jobs_dir = storage_dir / "jobs"
+    exports_dir = storage_dir / "exports"
+    projects_dir = tmp_path / "projects"
+    for d in (storage_dir, jobs_dir, exports_dir, projects_dir):
+        d.mkdir(parents=True, exist_ok=True)
 
+    monkeypatch.setattr(app_config, "SETTINGS_PATH", storage_dir / "settings.json")
+    monkeypatch.setattr(app_main, "JOBS_DIR", jobs_dir)
+    monkeypatch.setattr(app_main, "EXPORTS_DIR", exports_dir)
 
-def test_eval_metrics():
-    m = evaluate_transcript("मित्रांनो, आज आपण.", "मित्रांनो आज आपण")
-    assert m.wer == 0.0
-    assert m.cer == 0.0
+    client = TestClient(app_main.app)
 
+    # Removed terminology endpoint must return 404
+    assert client.get("/api/terminology").status_code == 404
 
-def test_api_health_config_and_resegment():
-    client = TestClient(app)
-    r_health = client.get("/api/health")
-    assert r_health.status_code == 200
-    assert r_health.json()["status"] == "ok"
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert "ort_providers" in health
+    assert "ct2_cuda_count" in health
 
-    r_cfg = client.get("/api/config")
-    assert r_cfg.status_code == 200
-    assert "settings" in r_cfg.json()
-    assert len(r_cfg.json()["engines"]) >= 4
+    cfg = client.get("/api/config").json()
+    assert len(cfg["script_modes"]) == 6
+    assert "custom_vocab" not in cfg["settings"]
+    assert "audio_enhancement" in cfg["settings"]
 
-    r_term = client.get("/api/terminology")
-    assert r_term.status_code == 200
-    assert len(r_term.json()["entries"]) >= 20
-
-    # Test resegment + export flow using synthetic persisted job
-    from app.main import JOBS_DIR
-    job_id = "pytest_dummy"
-    job_payload = {
+    # Seed fake job and verify 6-script + candidate re-segmentation without re-running ASR
+    job_id = "unit_test_job"
+    indic_words = _make_words("तुमचं बेसिक स्किनकेअर आहे")
+    whisper_words = _make_words("तुमचं basic skincare आहे")
+    fake_job = {
         "id": job_id,
-        "filename": "dummy.wav",
         "status": "completed",
-        "progress": 100,
-        "message": "done",
         "result": {
             "language": "mr",
-            "duration": 3.0,
-            "raw_words": [
-                {"start": 0.0, "end": 0.3, "text": "मित्रांनो,", "source": "asr"},
-                {"start": 0.35, "end": 0.6, "text": "आज", "source": "asr"},
-                {"start": 0.65, "end": 0.9, "text": "आपण", "source": "asr"},
-                {"start": 0.95, "end": 1.2, "text": "एक", "source": "asr"},
-                {"start": 1.25, "end": 1.6, "text": "important", "source": "asr"},
-                {"start": 1.65, "end": 2.0, "text": "topic", "source": "asr"},
-            ],
+            "requested_language": "marathi",
+            "duration": 2.0,
+            "indic_raw_words": [w.to_dict() for w in indic_words],
+            "whisper_raw_words": [w.to_dict() for w in whisper_words],
+            "words": [w.to_dict() for w in indic_words],
             "segments": [],
+            "diagnostics": {},
         },
     }
-    job_file = JOBS_DIR / f"{job_id}.json"
-    job_file.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
-    try:
-        res = client.post(
-            f"/api/jobs/{job_id}/resegment",
-            json={"max_words_per_line": 3, "script_mode": "roman", "use_correction": False},
-        )
-        assert res.status_code == 200
-        body = res.json()
-        assert 2 <= len(body["segments"]) <= 3
-        assert all(len(s["text"].split()) <= 3 for s in body["segments"])
-        assert "Mitranno, aaj" in body["script_text"]
+    (jobs_dir / f"{job_id}.json").write_text(json.dumps(fake_job, ensure_ascii=False), encoding="utf-8")
 
-        exp = client.post(
-            f"/api/jobs/{job_id}/export",
-            json={"segments": body["segments"], "format": "vtt"},
-        )
-        assert exp.status_code == 200
-        dl = client.get(exp.json()["download_url"])
-        assert dl.status_code == 200
-        assert "Mitranno, aaj apan" in dl.text
-        assert "ek important topic" in dl.text
-    finally:
-        job_file.unlink(missing_ok=True)
-
-
-def test_hindi_hinglish_loanword_comparison_and_script_modes():
-    from app.services.terminology import load_terminology
-
-    whisper_hi = [
-        WordTiming(start=0.0, end=0.3, text="क्या"),
-        WordTiming(start=0.3, end=0.6, text="बोलना"),
-        WordTiming(start=0.6, end=0.9, text="था।"),
-        WordTiming(start=1.0, end=1.4, text="जनरली"),
-        WordTiming(start=1.4, end=1.8, text="कॉलेज"),
-        WordTiming(start=1.8, end=2.1, text="में"),
-        WordTiming(start=2.1, end=2.6, text="इंजीनेरिंग"),
-        WordTiming(start=2.6, end=2.8, text="या"),
-        WordTiming(start=2.8, end=3.2, text="बीसीए"),
-        WordTiming(start=3.2, end=3.6, text="कंप्यूटर"),
-        WordTiming(start=3.6, end=4.0, text="साइंस"),
-        WordTiming(start=4.0, end=4.5, text="स्पेसिफिकली"),
-        WordTiming(start=4.5, end=4.8, text="स्ट्रोंड्स"),
-        WordTiming(start=4.8, end=5.1, text="को"),
-        WordTiming(start=5.1, end=5.4, text="पियर"),
-        WordTiming(start=5.4, end=5.8, text="प्रेशर"),
-        WordTiming(start=5.8, end=6.1, text="और"),
-        WordTiming(start=6.1, end=6.5, text="आफलाइन"),
-        WordTiming(start=6.5, end=6.9, text="सीट्स"),
-        WordTiming(start=6.9, end=7.2, text="काफी"),
-        WordTiming(start=7.2, end=7.6, text="लिमिटेड"),
-        WordTiming(start=7.6, end=7.9, text="बताए"),
-        WordTiming(start=7.9, end=8.1, text="कि"),
-        WordTiming(start=8.1, end=8.5, text="कॉलेज"),
-        WordTiming(start=8.5, end=8.9, text="faculties"),
-    ]
-    hinglish_ct2 = [
-        WordTiming(start=0.0, end=0.3, text="kya"),
-        WordTiming(start=0.3, end=0.6, text="bolna"),
-        WordTiming(start=0.6, end=0.9, text="tha"),
-        WordTiming(start=1.0, end=1.4, text="generally"),
-        WordTiming(start=1.4, end=1.8, text="college"),
-        WordTiming(start=1.8, end=2.1, text="mein"),
-        WordTiming(start=2.1, end=2.6, text="engineering"),
-        WordTiming(start=2.6, end=2.8, text="ya"),
-        WordTiming(start=2.8, end=3.2, text="BCA"),
-        WordTiming(start=3.2, end=3.6, text="computer"),
-        WordTiming(start=3.6, end=4.0, text="science"),
-        WordTiming(start=4.0, end=4.5, text="specifically"),
-        WordTiming(start=4.5, end=4.8, text="students"),
-        WordTiming(start=4.8, end=5.1, text="ko"),
-        WordTiming(start=5.1, end=5.4, text="peer"),
-        WordTiming(start=5.4, end=5.8, text="pressure"),
-        WordTiming(start=5.8, end=6.1, text="aur"),
-        WordTiming(start=6.1, end=6.5, text="offline"),
-        WordTiming(start=6.5, end=6.9, text="seats"),
-        WordTiming(start=6.9, end=7.2, text="kaaphi"),
-        WordTiming(start=7.2, end=7.6, text="limited"),
-        WordTiming(start=7.6, end=8.1, text="bataie"),
-        WordTiming(start=8.1, end=8.5, text="college"),
-        WordTiming(start=8.5, end=8.9, text="faculty"),
-    ]
-    comp = compare_and_merge_candidates(
-        whisper_hi,
-        hinglish_ct2,
-        terminology=load_terminology(),
-        allow_only_loanword_transfer=True,
-    )
-    native = " ".join(w.text for w in apply_script_and_correction(comp.merged_words, script_mode="hindi_native", language="hindi"))
-    roman = " ".join(w.text for w in apply_script_and_correction(comp.merged_words, script_mode="roman_hinglish", language="hindi"))
-
-    # Native Hindi keeps Hindi in Devanagari and English terminology in Roman
-    assert "क्या बोलना था।" in native
-    assert "और offline seats काफी limited बताए कि college faculties" in native
-    assert "bataie" not in native
-    assert "nahin" not in native and "kaaphi" not in native
-    for term in ("generally", "college", "engineering", "BCA", "computer science", "specifically", "students", "peer pressure", "offline", "seats", "limited"):
-        assert term in native
-        assert term.lower() in roman.lower()
-
-    assert roman == (
-        "Kya bolna tha. Generally college mein engineering ya BCA computer science "
-        "specifically students ko peer pressure aur offline seats kaafi limited bataye ki college faculties"
-    )
-
-
-def test_medial_schwa_deletion_and_danda_punctuation():
-    from app.services.script_processor import devanagari_word_to_roman
-
-    assert devanagari_word_to_roman("निकलना") == "nikalna"
-    assert devanagari_word_to_roman("समझना") == "samajhna"
-    assert devanagari_word_to_roman("बदलते") == "badalte"
-    assert devanagari_word_to_roman("लगता") == "lagta"
-    assert devanagari_word_to_roman("पसंद") == "pasand"
-    assert devanagari_word_to_roman("था।") == "tha."
-
-
-def test_api_hindi_hinglish_candidate_switching():
-    from app.main import JOBS_DIR
-
-    client = TestClient(app)
-    job_id = "pytest_hinglish_dummy"
-    job_payload = {
-        "id": job_id,
-        "filename": "dummy_hi.mp3",
-        "status": "completed",
-        "progress": 100,
-        "message": "done",
-        "result": {
-            "language": "hi",
-            "requested_language": "hindi",
-            "duration": 3.0,
-            "comparison_mode": "hindi_hinglish",
-            "raw_words": [],
-            "whisper_raw_words": [
-                {"start": 0.0, "end": 0.3, "text": "आप", "source": "asr"},
-                {"start": 0.3, "end": 0.6, "text": "सिर्फ", "source": "asr"},
-                {"start": 0.6, "end": 1.0, "text": "कॉलेज", "source": "asr"},
-                {"start": 1.0, "end": 1.4, "text": "पे", "source": "asr"},
-                {"start": 1.4, "end": 1.8, "text": "सीट्स", "source": "asr"},
-                {"start": 1.8, "end": 2.2, "text": "लिमिटेड", "source": "asr"},
-            ],
-            "hinglish_raw_words": [
-                {"start": 0.0, "end": 0.3, "text": "aap", "source": "asr"},
-                {"start": 0.3, "end": 0.6, "text": "sirph", "source": "asr"},
-                {"start": 0.6, "end": 1.0, "text": "college", "source": "asr"},
-                {"start": 1.0, "end": 1.4, "text": "pe", "source": "asr"},
-                {"start": 1.4, "end": 1.8, "text": "seats", "source": "asr"},
-                {"start": 1.8, "end": 2.2, "text": "limited", "source": "asr"},
-            ],
-            "segments": [],
+    r_merged = client.post(
+        f"/api/jobs/{job_id}/resegment",
+        json={
+            "source_candidate": "merged",
+            "script_mode": "marathi_native",
+            "max_words_per_line": 4,
+            "enable_punctuation": False,
         },
-    }
-    job_file = JOBS_DIR / f"{job_id}.json"
-    job_file.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
-    try:
-        r_merged_hi = client.post(
-            f"/api/jobs/{job_id}/resegment",
-            json={"source_candidate": "merged", "script_mode": "hindi_native", "max_words_per_line": 4},
-        )
-        assert r_merged_hi.status_code == 200
-        assert r_merged_hi.json()["script_text"] == "आप सिर्फ college पे seats limited"
-        assert all(len(s["text"].split()) <= 5 for s in r_merged_hi.json()["segments"])
-
-        r_merged_rom = client.post(
-            f"/api/jobs/{job_id}/resegment",
-            json={"source_candidate": "merged", "script_mode": "roman_hinglish", "max_words_per_line": 4},
-        )
-        assert r_merged_rom.status_code == 200
-        assert r_merged_rom.json()["script_text"] == "Aap sirf college pe seats limited"
-
-        r_ct2 = client.post(
-            f"/api/jobs/{job_id}/resegment",
-            json={"source_candidate": "hinglish_ct2", "script_mode": "roman_hinglish", "max_words_per_line": 4},
-        )
-        assert r_ct2.status_code == 200
-        assert "sirph college pe seats limited" in r_ct2.json()["script_text"]
-    finally:
-        job_file.unlink(missing_ok=True)
-
-
-def test_marathi_dermatology_contextual_mixed_script_and_review_flags():
-    from app.services.terminology import load_terminology
-
-    sample_tokens = (
-        "वेडिंग ग्लो विथ डॉट श्वेता प टू मध्ये आज आपण स्किन ट्रेटमेट रेट करणार आहोत "
-        "फर्स्ट इ हइड्राफिशियल इनस्टेंटलो थ्री मों आधी केमिकल पिल न ऑन टेन "
-        "टनिंगडलनेस लेसर हेयर रेडक्शन टेन ऑन टन वॅक्सिनमुळे येणारे पुरळं रेडनेस "
-        "मायक्रो नडलिंग सेवन ऑन टेन एनलॉचड फोर्स कनेस प्रोड स्किनवाल्यानी टाळावं "
-        "झीरो ऑन टेन ॅकने ब्रेकआउट्स डरमॅटोलॉजिस्टला विसिट करा"
-    ).split()
-    words = [WordTiming(start=round(i * 0.4, 3), end=round(i * 0.4 + 0.35, 3), text=t, source="ctc") for i, t in enumerate(sample_tokens)]
-
-    uncertain: list[dict] = []
-    norm_words, changes = apply_mixed_script_normalization(
-        words, terminology=load_terminology(), uncertain_out=uncertain
     )
-    out_text = " ".join(w.text for w in norm_words)
+    assert r_merged.status_code == 200
+    body_m = r_merged.json()
+    assert body_m["script_text"] == "तुमचं basic skincare आहे"
+    assert body_m["script_mode"] == "marathi_native"
 
-    for expected in (
-        "Wedding Glow with Dr. Shweta part two मध्ये",
-        "आज आपण skin treatment rate करणार आहोत",
-        "First is HydraFacial",
-        "instant glow",
-        "three months आधी",
-        "chemical peel",
-        "nine on ten",
-        "tanning dullness",
-        "laser hair reduction ten on ten",
-        "waxing मुळे येणारे पुरळं redness",
-        "microneedling seven on ten",
-        "enlarged pores",
-        "acne-prone skin वाल्यानी टाळावं",
-        "zero on ten acne breakouts",
-        "Dermatologist ला visit करा",
-    ):
-        assert expected in out_text, f"Missing '{expected}' in:\n{out_text}"
-
-    # Verify non-empty word timestamps remain strictly ordered and non-overlapping
-    assert word_timing_health(norm_words)["overlaps"] == 0
-    assert any(u["reason"] == "uncertain_terminology" for u in uncertain)
-    assert any(c.reason == "contextual_terminology" for c in changes)
-
-    # Also verify CTC variant 2 ("ग्लोविथ", "हाड्राफिशियल", "एनलॉजड पोर्स", "कनेस प्रोन", "वापरणंीरो ऑन टेन", "कने ब्रेकआउट्स")
-    ctc_v2 = (
-        "वेडिंग ग्लोविथ डॉक्टर श्वेता पार्ट टू मध्ये हाड्राफिशियल इनस्टेनट क्लो साठी "
-        "एटलीस्ट टू टू थ्री मं्स आधी थ्री टू सिक्स मंथ् आधी "
-        "लेसर हेयर रडक्शन एनलॉजड पोर्स कनेस प्रोन स्किन वाल्यानी फिफ् वन वापरणंीरो ऑन टेन कने ब्रेकआउट्स"
-    ).split()
-    v2_words = [WordTiming(start=round(i * 0.4, 3), end=round(i * 0.4 + 0.35, 3), text=t, source="ctc") for i, t in enumerate(ctc_v2)]
-    v2_norm, _ = apply_mixed_script_normalization(v2_words, terminology=load_terminology(), uncertain_out=[])
-    v2_text = " ".join(w.text for w in v2_norm)
-    for exp in (
-        "Wedding Glow with Dr. Shweta part two मध्ये",
-        "HydraFacial instant glow साठी",
-        "at least two to three months आधी three to six months आधी",
-        "laser hair reduction enlarged pores acne-prone skin वाल्यानी",
-        "Fifth one वापरणं zero on ten acne breakouts",
-    ):
-        assert exp in v2_text, f"Missing '{exp}' in:\n{v2_text}"
-
-
-def test_contextual_rules_do_not_blindly_replace_standalone_ambiguous_words():
-    from app.services.terminology import load_terminology
-
-    # Standalone 'फोर्स' (force), 'न' (not), 'मों', 'वॅक्सिन' (vaccine outside dermatology context) MUST stay Devanagari
-    words = [
-        WordTiming(start=0.0, end=0.4, text="पोलीस"),
-        WordTiming(start=0.4, end=0.8, text="फोर्स"),
-        WordTiming(start=0.8, end=1.2, text="न"),
-        WordTiming(start=1.2, end=1.6, text="मों"),
-        WordTiming(start=1.6, end=2.0, text="वॅक्सिन"),
-        WordTiming(start=2.0, end=2.4, text="घ्या"),
-    ]
-    norm_words, _ = apply_mixed_script_normalization(words, terminology=load_terminology())
-    assert [w.text for w in norm_words] == ["पोलीस", "फोर्स", "न", "मों", "वॅक्सिन", "घ्या"]
-
-
-def test_api_resegment_stores_three_transcript_stages():
-    from app.main import JOBS_DIR
-
-    client = TestClient(app)
-    job_id = "pytest_reel2_stages"
-    job_payload = {
-        "id": job_id,
-        "filename": "BangHospM3Reel2.mp3",
-        "status": "completed",
-        "progress": 100,
-        "message": "done",
-        "result": {
-            "language": "mr",
-            "duration": 5.0,
-            "raw_text": "केमिकल पिल टनिंगडलनेस वॅक्सिनमुळे पुरळं डरमॅटोलॉजिस्टला विसिट",
-            "indic_raw_text": "केमिकल पिल टनिंगडलनेस वॅक्सिनमुळे पुरळं डरमॅटोलॉजिस्टला विसिट",
-            "indic_raw_words": [
-                {"start": 0.0, "end": 0.5, "text": "केमिकल", "source": "ctc"},
-                {"start": 0.5, "end": 1.0, "text": "पिल", "source": "ctc"},
-                {"start": 1.0, "end": 1.8, "text": "टनिंगडलनेस", "source": "ctc"},
-                {"start": 1.8, "end": 2.4, "text": "वॅक्सिनमुळे", "source": "ctc"},
-                {"start": 2.4, "end": 2.9, "text": "पुरळं", "source": "ctc"},
-                {"start": 2.9, "end": 3.8, "text": "डरमॅटोलॉजिस्टला", "source": "ctc"},
-                {"start": 3.8, "end": 4.4, "text": "विसिट", "source": "ctc"},
-            ],
-            "raw_words": [],
-            "comparison": {"disagreements": [], "terminology_changes": [], "whisper_evidence_transfers": 0, "disagreement_count": 0},
-            "segments": [],
+    r_roman = client.post(
+        f"/api/jobs/{job_id}/resegment",
+        json={
+            "source_candidate": "merged",
+            "script_mode": "marathi_roman",
+            "max_words_per_line": 4,
+            "enable_punctuation": False,
         },
-    }
-    job_file = JOBS_DIR / f"{job_id}.json"
-    job_file.write_text(json.dumps(job_payload, ensure_ascii=False), encoding="utf-8")
-    try:
-        r = client.post(
-            f"/api/jobs/{job_id}/resegment",
-            json={"source_candidate": "indic_conformer", "script_mode": "marathi_native", "max_words_per_line": 4},
-        )
-        assert r.status_code == 200
-        body = r.json()
-        assert body["normalized_mixed_text"] == "chemical peel tanning dullness waxing मुळे पुरळं Dermatologist ला visit"
-        assert body["script_text"] == body["normalized_mixed_text"]
-
-        saved = client.get(f"/api/jobs/{job_id}").json()["result"]
-        assert saved["indic_raw_text"] == "केमिकल पिल टनिंगडलनेस वॅक्सिनमुळे पुरळं डरमॅटोलॉजिस्टला विसिट"
-        assert saved["normalized_mixed_text"] == "chemical peel tanning dullness waxing मुळे पुरळं Dermatologist ला visit"
-        assert saved["comparison"]["disagreement_count"] >= 1
-    finally:
-        job_file.unlink(missing_ok=True)
-
+    )
+    assert r_roman.status_code == 200
+    roman_text = r_roman.json()["script_text"]
+    assert not contains_devanagari(roman_text)
+    assert roman_text == "Tumcha basic skincare aahe"

@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import tempfile
 import threading
 import time
-from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -13,21 +13,45 @@ from faster_whisper import BatchedInferencePipeline, WhisperModel
 
 from app.config import SUPPORTED_LANGUAGES
 from app.models.base import ASREngine, ProgressCallback, RawSegment, TranscriptionResult, WordTiming
-from app.services.audio import split_wav_into_chunks, wav_duration
+from app.services.audio import (
+    analyze_audio_quality,
+    chunk_speech_energy_active,
+    deduplicate_overlap_words,
+    split_wav_into_chunks,
+    wav_duration,
+)
 
-# Concise domain-neutral code-switching prompts that guide script preservation
-# without inventing words. Used only when user enables language-aware prompting.
-_LANGUAGE_PROMPTS: dict[str, str] = {
-    "marathi": "मित्रांनो, आज आपण important topic discuss करणार आहोत. Video save करा.",
-    "hindi": "दोस्तों, generally college में engineering, BCA, computer science, peer pressure और offline workshop के बारे में discuss करेंगे।",
-    "hinglish": "दोस्तों, generally college में engineering, BCA, computer science, peer pressure और offline workshop के बारे में discuss करेंगे।",
-    "auto": "मित्रांनो, दोस्तों, generally college में engineering, skincare routine और workshop के बारे में discuss करेंगे।",
-    "english": "Welcome back. Today we discuss an important topic.",
-}
+
+def _windows_avail_commit_gb() -> float | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        class _MEMSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        ms = _MEMSTATUSEX()
+        ms.dwLength = ctypes.sizeof(_MEMSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            return float(ms.ullAvailPageFile) / (1024.0 ** 3)
+    except Exception:
+        pass
+    return None
 
 
 class WhisperEngine(ASREngine):
-    """faster-whisper CUDA/CPU engine with persistent model cache and chunk offset support."""
+    """faster-whisper CUDA/CPU engine with clean prompting, overlap chunking, and energy-backed VAD fallback."""
 
     def __init__(
         self,
@@ -67,20 +91,24 @@ class WhisperEngine(ASREngine):
             if self._model is not None:
                 return 0.0
 
+            os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
             t0 = time.perf_counter()
             if self.device == "cuda":
                 cuda_count = ctranslate2.get_cuda_device_count()
                 if cuda_count <= 0:
                     raise RuntimeError(
                         "CUDA requested, but CTranslate2 detected 0 CUDA devices. "
-                        "Check NVIDIA driver, CUDA 12 runtime DLLs (cublas64_12.dll), and GPU availability."
+                        "Check NVIDIA driver, CUDA 12 runtime DLLs, and GPU availability."
                     )
                 supported = ctranslate2.get_supported_compute_types("cuda")
                 if self.compute_type not in supported:
                     raise RuntimeError(
-                        f"Compute type '{self.compute_type}' is not supported on this CUDA GPU. "
-                        f"Supported types: {sorted(supported)}"
+                        f"Compute type '{self.compute_type}' is not supported on CUDA. Supported: {sorted(supported)}"
                     )
+                if "large" in self.model_size and self.compute_type == "int8_float16":
+                    avail_commit = _windows_avail_commit_gb()
+                    if avail_commit is not None and avail_commit < 6.8:
+                        self.compute_type = "int8"
 
             try:
                 self._model = WhisperModel(
@@ -91,24 +119,246 @@ class WhisperEngine(ASREngine):
                 if self.use_batched:
                     self._batched = BatchedInferencePipeline(model=self._model)
             except Exception as exc:
-                # Never silently fall back to CPU when CUDA fails.
                 self._model = None
                 self._batched = None
+                err_low = str(exc).lower()
+                is_mem_err = any(k in err_low for k in ("mkl_malloc", "out of memory", "1455", "paging file", "alloc"))
+                if self.device == "cuda" and self.compute_type != "int8" and is_mem_err:
+                    import gc
+                    gc.collect()
+                    try:
+                        self.compute_type = "int8"
+                        self._model = WhisperModel(
+                            self.model_size,
+                            device="cuda",
+                            compute_type="int8",
+                        )
+                        if self.use_batched:
+                            self._batched = BatchedInferencePipeline(model=self._model)
+                        return time.perf_counter() - t0
+                    except Exception as retry_exc:
+                        self._model = None
+                        self._batched = None
+                        raise RuntimeError(
+                            f"Failed to initialize {self.model_size} on cuda (int8 fallback after {exc}): {retry_exc}"
+                        ) from retry_exc
                 raise RuntimeError(
                     f"Failed to initialize {self.model_size} on {self.device} ({self.compute_type}): {exc}"
                 ) from exc
 
             return time.perf_counter() - t0
 
+    def detect_language(self, audio_path: Path) -> tuple[str, float]:
+        """Run explicit language identification probe without mutating caller state."""
+        self.load()
+        assert self._model is not None
+        _, info = self._model.transcribe(
+            str(audio_path),
+            language=None,
+            beam_size=1,
+            vad_filter=True,
+            without_timestamps=True,
+            condition_on_previous_text=False,
+        )
+        return str(getattr(info, "language", "auto") or "auto"), float(getattr(info, "language_probability", 0.0) or 0.0)
+
     def _resolve_language_hint(self, language: str) -> str | None:
         if self.forced_language_code is not None:
             return self.forced_language_code
+        if language in ("mr", "hi", "en"):
+            return language
         return SUPPORTED_LANGUAGES.get(language)
 
-    def _resolve_initial_prompt(self, language: str) -> str | None:
-        if self.forced_language_code is not None:
-            return None
-        return _LANGUAGE_PROMPTS.get(language)
+    def _decode_chunk_pass(
+        self,
+        chunk_path: Path,
+        offset_sec: float,
+        duration_sec: float,
+        total_duration: float,
+        *,
+        lang_code: str | None,
+        beam_size: int,
+        use_vad: bool,
+        vad_params: dict[str, Any] | None,
+        tmp_dir: str,
+        chunk_idx: int,
+        progress_cb: ProgressCallback | None,
+    ) -> tuple[list[RawSegment], list[WordTiming], Any, bool, bool]:
+        assert self._model is not None
+        if self.use_batched and self._batched is not None and use_vad:
+            seg_iter, info_obj = self._batched.transcribe(
+                str(chunk_path),
+                language=lang_code,
+                batch_size=self.batch_size,
+                beam_size=beam_size,
+                initial_prompt=None,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters=vad_params,
+                without_timestamps=False,
+            )
+        else:
+            seg_iter, info_obj = self._model.transcribe(
+                str(chunk_path),
+                language=lang_code,
+                beam_size=beam_size,
+                temperature=[0.0, 0.2, 0.4, 0.6],
+                initial_prompt=None,
+                word_timestamps=True,
+                vad_filter=use_vad,
+                vad_parameters=vad_params if use_vad else None,
+                condition_on_previous_text=False,
+            )
+
+        c_segs: list[RawSegment] = []
+        c_words: list[WordTiming] = []
+        c_tail_rec = False
+        has_unaligned = False
+
+        for seg in seg_iter:
+            seg_start = round(float(seg.start) + offset_sec, 3)
+            seg_end = round(float(seg.end) + offset_sec, 3)
+            seg_text = (seg.text or "").replace("\ufffd", "").strip()
+
+            seg_words: list[WordTiming] = []
+            if getattr(seg, "words", None):
+                for w in seg.words:
+                    w_txt = (w.word or "").replace("\ufffd", "").strip()
+                    if not w_txt:
+                        continue
+                    ws = round(float(w.start) + offset_sec, 3)
+                    we = round(float(w.end) + offset_sec, 3)
+                    wt = WordTiming(
+                        start=ws,
+                        end=we,
+                        text=w_txt,
+                        probability=float(getattr(w, "probability", 0.0))
+                        if getattr(w, "probability", None) is not None
+                        else None,
+                        source="asr",
+                        raw_start=ws,
+                        raw_end=we,
+                        is_estimated=False,
+                    )
+                    seg_words.append(wt)
+                    c_words.append(wt)
+            elif seg_text:
+                # Never divide segment duration equally to fabricate word times;
+                # preserve exact segment span and flag word timing as unavailable.
+                has_unaligned = True
+                for tok in seg_text.split():
+                    wt = WordTiming(
+                        start=seg_start,
+                        end=seg_end,
+                        text=tok,
+                        source="segment_unaligned",
+                        raw_start=seg_start,
+                        raw_end=seg_end,
+                        is_estimated=True,
+                    )
+                    seg_words.append(wt)
+                    c_words.append(wt)
+
+            # Detect Whisper 224-token truncation: short final word stretched >2s to chunk end
+            if (
+                len(seg_words) >= 2
+                and seg_end >= (offset_sec + duration_sec - 0.5)
+                and (seg_words[-1].end - seg_words[-1].start) > 2.0
+                and len(seg_words[-1].text.strip(".,?!।")) <= 3
+                and seg_words[-1].source == "asr"
+            ):
+                trunc_word = seg_words.pop()
+                if c_words and c_words[-1] is trunc_word:
+                    c_words.pop()
+                resume_at = seg_words[-1].end if seg_words else trunc_word.start
+                remaining = (offset_sec + duration_sec) - resume_at
+                if remaining > 1.2:
+                    tail_wav = Path(tmp_dir) / f"tail_{chunk_idx}.wav"
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-ss", f"{max(0.0, resume_at - offset_sec):.3f}",
+                            "-i", str(chunk_path), "-c", "copy", str(tail_wav),
+                        ],
+                        capture_output=True,
+                    )
+                    if tail_wav.exists() and tail_wav.stat().st_size > 1000:
+                        tail_iter, _ = self._model.transcribe(
+                            str(tail_wav),
+                            language=lang_code,
+                            beam_size=beam_size,
+                            temperature=[0.0, 0.2, 0.4],
+                            initial_prompt=None,
+                            word_timestamps=True,
+                            vad_filter=False,
+                            condition_on_previous_text=False,
+                        )
+                        tail_segs = list(tail_iter)
+                        if tail_segs:
+                            c_tail_rec = True
+                            seg_end = round(resume_at, 3)
+                            seg_text = " ".join(w.text for w in seg_words).strip()
+                            c_segs.append(
+                                RawSegment(
+                                    start=seg_start,
+                                    end=seg_end,
+                                    text=seg_text,
+                                    words=seg_words,
+                                    avg_logprob=getattr(seg, "avg_logprob", None),
+                                    no_speech_prob=getattr(seg, "no_speech_prob", None),
+                                    word_timing_available=not has_unaligned,
+                                )
+                            )
+                            for tseg in tail_segs:
+                                t_words: list[WordTiming] = []
+                                tseg_s = round(float(tseg.start) + resume_at, 3)
+                                tseg_e = round(float(tseg.end) + resume_at, 3)
+                                for tw in getattr(tseg, "words", None) or []:
+                                    tw_txt = (tw.word or "").replace("\ufffd", "").strip()
+                                    if not tw_txt:
+                                        continue
+                                    tws = round(float(tw.start) + resume_at, 3)
+                                    twe = round(float(tw.end) + resume_at, 3)
+                                    tw_obj = WordTiming(
+                                        start=tws,
+                                        end=twe,
+                                        text=tw_txt,
+                                        probability=float(getattr(tw, "probability", 0.0))
+                                        if getattr(tw, "probability", None) is not None
+                                        else None,
+                                        source="asr",
+                                        raw_start=tws,
+                                        raw_end=twe,
+                                        is_estimated=False,
+                                    )
+                                    t_words.append(tw_obj)
+                                    c_words.append(tw_obj)
+                                c_segs.append(
+                                    RawSegment(
+                                        start=tseg_s,
+                                        end=tseg_e,
+                                        text=(tseg.text or "").replace("\ufffd", "").strip(),
+                                        words=t_words,
+                                        word_timing_available=bool(t_words),
+                                    )
+                                )
+                            continue
+
+            c_segs.append(
+                RawSegment(
+                    start=seg_start,
+                    end=seg_end,
+                    text=seg_text,
+                    words=seg_words,
+                    avg_logprob=getattr(seg, "avg_logprob", None),
+                    no_speech_prob=getattr(seg, "no_speech_prob", None),
+                    word_timing_available=not any(w.source == "segment_unaligned" for w in seg_words),
+                )
+            )
+            if progress_cb and total_duration > 0:
+                pct = min(90.0, 25.0 + 65.0 * (seg_end / total_duration))
+                progress_cb(pct, f"Transcribing on {self.device.upper()} ({seg_end:.1f}s / {total_duration:.1f}s)")
+
+        return c_segs, c_words, info_obj, c_tail_rec, has_unaligned
 
     def transcribe(
         self,
@@ -118,26 +368,22 @@ class WhisperEngine(ASREngine):
         script_mode: str = "marathi_native",
         beam_size: int = 5,
         vad_filter: bool = True,
-        vad_min_silence_ms: int = 600,
+        vad_min_silence_ms: int = 550,
         vad_speech_pad_ms: int = 600,
         chunk_length_sec: int = 0,
-        custom_vocab: list[str] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> TranscriptionResult:
+        _ = script_mode
         load_sec = self.load()
         assert self._model is not None
 
         total_duration = wav_duration(audio_path)
+        quality = analyze_audio_quality(audio_path)
         lang_code = self._resolve_language_hint(language)
-        initial_prompt = self._resolve_initial_prompt(language)
-        if custom_vocab and self.forced_language_code is None:
-            # Keep prompt concise (max 8 terms) so decoder never hits Whisper's 224-token Devanagari cap.
-            vocab_str = ", ".join(custom_vocab[:8])
-            initial_prompt = f"{initial_prompt} {vocab_str}.".strip() if initial_prompt else vocab_str
 
         vad_params = (
             {
-                "threshold": 0.35,
+                "threshold": 0.30,
                 "min_silence_duration_ms": vad_min_silence_ms,
                 "speech_pad_ms": vad_speech_pad_ms,
             }
@@ -150,12 +396,12 @@ class WhisperEngine(ASREngine):
         detected_lang: str | None = lang_code
         detected_prob: float = 1.0 if lang_code else 0.0
         tail_recovered = False
+        vad_retried_regions = 0
+        any_unaligned = False
 
         t_transcribe_start = time.perf_counter()
-
-        # Silence-split long recordings (> 48s) at ~30s pauses when chunk_length_sec == 0
-        # so long videos process safely without distorting short clips.
-        effective_chunk = chunk_length_sec if chunk_length_sec > 0 else (30 if total_duration > 48.0 else 0)
+        # Use 24s chunks with 0.75s overlap for recordings > 36s so boundaries never chop words
+        effective_chunk = chunk_length_sec if chunk_length_sec > 0 else (24 if total_duration > 36.0 else 0)
 
         with tempfile.TemporaryDirectory(prefix="subtitle_chunks_") as tmp_dir:
             chunks = split_wav_into_chunks(
@@ -163,186 +409,76 @@ class WhisperEngine(ASREngine):
                 total_duration=total_duration,
                 chunk_length_sec=effective_chunk,
                 work_dir=Path(tmp_dir),
+                overlap_sec=0.75,
             )
 
             for chunk_idx, chunk in enumerate(chunks):
                 if progress_cb and len(chunks) > 1:
-                    pct = 25.0 + 65.0 * (chunk.offset_sec / max(0.1, total_duration))
+                    pct = 25.0 + 60.0 * (chunk.offset_sec / max(0.1, total_duration))
                     progress_cb(pct, f"Transcribing chunk {chunk_idx + 1}/{len(chunks)} on {self.device.upper()}")
 
-                def _decode_chunk(prompt_text: str | None) -> tuple[list[RawSegment], list[WordTiming], Any, bool]:
-                    if self.use_batched and self._batched is not None and vad_filter:
-                        seg_iter, info_obj = self._batched.transcribe(
-                            str(chunk.path),
-                            language=lang_code,
-                            batch_size=self.batch_size,
+                chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = self._decode_chunk_pass(
+                    chunk.path,
+                    chunk.offset_sec,
+                    chunk.duration_sec,
+                    total_duration,
+                    lang_code=lang_code,
+                    beam_size=beam_size,
+                    use_vad=vad_filter,
+                    vad_params=vad_params,
+                    tmp_dir=tmp_dir,
+                    chunk_idx=chunk_idx,
+                    progress_cb=progress_cb,
+                )
+
+                # Energy-backed VAD safety guard: never let VAD silently drop real speech!
+                if vad_filter:
+                    uncovered_empty = not chunk_words and chunk_speech_energy_active(
+                        audio_path, chunk.offset_sec, chunk.offset_sec + chunk.duration_sec,
+                        noise_floor_dbfs=quality.noise_floor_dbfs,
+                    )
+                    missing_tail = (
+                        bool(chunk_words)
+                        and (chunk.offset_sec + chunk.duration_sec - chunk_words[-1].end) > 3.0
+                        and chunk_speech_energy_active(
+                            audio_path,
+                            chunk_words[-1].end + 0.2,
+                            chunk.offset_sec + chunk.duration_sec,
+                            noise_floor_dbfs=quality.noise_floor_dbfs,
+                        )
+                    )
+                    missing_head = (
+                        bool(chunk_words)
+                        and (chunk_words[0].start - chunk.offset_sec) > 2.5
+                        and chunk_speech_energy_active(
+                            audio_path,
+                            chunk.offset_sec,
+                            chunk_words[0].start - 0.2,
+                            noise_floor_dbfs=quality.noise_floor_dbfs,
+                        )
+                    )
+                    if uncovered_empty or missing_tail or missing_head:
+                        r_segs, r_words, r_info, r_tail, r_unaligned = self._decode_chunk_pass(
+                            chunk.path,
+                            chunk.offset_sec,
+                            chunk.duration_sec,
+                            total_duration,
+                            lang_code=lang_code,
                             beam_size=beam_size,
-                            initial_prompt=prompt_text,
-                            word_timestamps=True,
-                            vad_filter=True,
-                            vad_parameters=vad_params,
-                            without_timestamps=False,
+                            use_vad=False,
+                            vad_params=None,
+                            tmp_dir=tmp_dir,
+                            chunk_idx=chunk_idx,
+                            progress_cb=progress_cb,
                         )
-                    else:
-                        seg_iter, info_obj = self._model.transcribe(
-                            str(chunk.path),
-                            language=lang_code,
-                            beam_size=beam_size,
-                            temperature=[0.0, 0.2, 0.4, 0.6],
-                            initial_prompt=prompt_text,
-                            word_timestamps=True,
-                            vad_filter=vad_filter,
-                            vad_parameters=vad_params,
-                            condition_on_previous_text=False,
-                        )
-
-                    c_segs: list[RawSegment] = []
-                    c_words: list[WordTiming] = []
-                    c_tail_rec = False
-
-                    for seg in seg_iter:
-                        seg_start = round(float(seg.start) + chunk.offset_sec, 3)
-                        seg_end = round(float(seg.end) + chunk.offset_sec, 3)
-                        seg_text = (seg.text or "").replace("\ufffd", "").strip()
-
-                        seg_words: list[WordTiming] = []
-                        if getattr(seg, "words", None):
-                            for w in seg.words:
-                                w_txt = (w.word or "").replace("\ufffd", "").strip()
-                                wt = WordTiming(
-                                    start=round(float(w.start) + chunk.offset_sec, 3),
-                                    end=round(float(w.end) + chunk.offset_sec, 3),
-                                    text=w_txt,
-                                    probability=float(getattr(w, "probability", 0.0))
-                                    if getattr(w, "probability", None) is not None
-                                    else None,
-                                    source="asr",
-                                )
-                                if wt.text:
-                                    seg_words.append(wt)
-                                    c_words.append(wt)
-                        elif seg_text:
-                            # Explicit fallback flag: never fabricate equal-duration timings silently.
-                            tokens = seg_text.split()
-                            span = max(0.1, seg_end - seg_start)
-                            step = span / max(1, len(tokens))
-                            for idx, tok in enumerate(tokens):
-                                wt = WordTiming(
-                                    start=round(seg_start + idx * step, 3),
-                                    end=round(seg_start + (idx + 1) * step, 3),
-                                    text=tok,
-                                    source="estimated_segment_only",
-                                )
-                                seg_words.append(wt)
-                                c_words.append(wt)
-
-                        # Detect Whisper 224-token Devanagari window truncation:
-                        # last word is a short fragment stretched > 2.0s to chunk end.
-                        if (
-                            len(seg_words) >= 2
-                            and seg_end >= (chunk.offset_sec + chunk.duration_sec - 0.5)
-                            and (seg_words[-1].end - seg_words[-1].start) > 2.0
-                            and len(seg_words[-1].text.strip(".,?!।")) <= 3
-                        ):
-                            trunc_word = seg_words.pop()
-                            if c_words and c_words[-1] is trunc_word:
-                                c_words.pop()
-                            resume_at = seg_words[-1].end if seg_words else trunc_word.start
-                            remaining = (chunk.offset_sec + chunk.duration_sec) - resume_at
-                            if remaining > 1.2:
-                                import subprocess
-                                tail_wav = Path(tmp_dir) / f"tail_{chunk_idx}.wav"
-                                subprocess.run(
-                                    [
-                                        "ffmpeg", "-y", "-ss", f"{max(0.0, resume_at - chunk.offset_sec):.3f}",
-                                        "-i", str(chunk.path), "-c", "copy", str(tail_wav),
-                                    ],
-                                    capture_output=True,
-                                )
-                                if tail_wav.exists() and tail_wav.stat().st_size > 1000:
-                                    tail_iter, _ = self._model.transcribe(
-                                        str(tail_wav),
-                                        language=lang_code,
-                                        beam_size=beam_size,
-                                        temperature=[0.0, 0.2, 0.4],
-                                        initial_prompt=prompt_text,
-                                        word_timestamps=True,
-                                        vad_filter=False,
-                                        condition_on_previous_text=False,
-                                    )
-                                    tail_segs = list(tail_iter)
-                                    if tail_segs:
-                                        c_tail_rec = True
-                                        seg_end = round(resume_at, 3)
-                                        seg_text = " ".join(w.text for w in seg_words).strip()
-                                        c_segs.append(
-                                            RawSegment(
-                                                start=seg_start,
-                                                end=seg_end,
-                                                text=seg_text,
-                                                words=seg_words,
-                                                avg_logprob=getattr(seg, "avg_logprob", None),
-                                                no_speech_prob=getattr(seg, "no_speech_prob", None),
-                                            )
-                                        )
-                                        for tseg in tail_segs:
-                                            t_words: list[WordTiming] = []
-                                            for tw in getattr(tseg, "words", None) or []:
-                                                tw_obj = WordTiming(
-                                                    start=round(float(tw.start) + resume_at, 3),
-                                                    end=round(float(tw.end) + resume_at, 3),
-                                                    text=(tw.word or "").replace("\ufffd", "").strip(),
-                                                    probability=float(getattr(tw, "probability", 0.0))
-                                                    if getattr(tw, "probability", None) is not None
-                                                    else None,
-                                                    source="asr",
-                                                )
-                                                if tw_obj.text:
-                                                    t_words.append(tw_obj)
-                                                    c_words.append(tw_obj)
-                                            c_segs.append(
-                                                RawSegment(
-                                                    start=round(float(tseg.start) + resume_at, 3),
-                                                    end=round(float(tseg.end) + resume_at, 3),
-                                                    text=(tseg.text or "").replace("\ufffd", "").strip(),
-                                                    words=t_words,
-                                                )
-                                            )
-                                        continue
-
-                        c_segs.append(
-                            RawSegment(
-                                start=seg_start,
-                                end=seg_end,
-                                text=seg_text,
-                                words=seg_words,
-                                avg_logprob=getattr(seg, "avg_logprob", None),
-                                no_speech_prob=getattr(seg, "no_speech_prob", None),
-                            )
-                        )
-
-                        if progress_cb and total_duration > 0:
-                            pct = min(90.0, 25.0 + 65.0 * (seg_end / total_duration))
-                            progress_cb(pct, f"Transcribing on {self.device.upper()} ({seg_end:.1f}s / {total_duration:.1f}s)")
-
-                    return c_segs, c_words, info_obj, c_tail_rec
-
-                chunk_segs, chunk_words, info, chunk_tail_rec = _decode_chunk(initial_prompt)
-
-                # Guard against Whisper echoing initial_prompt or collapsing on dense code-switched chunks
-                if initial_prompt:
-                    chunk_txt = " ".join(s.text for s in chunk_segs).strip().lower()
-                    prompt_cmp = initial_prompt.strip().lower()
-                    echo_ratio = SequenceMatcher(None, chunk_txt, prompt_cmp).ratio() if chunk_txt else 0.0
-                    collapsed_long_chunk = chunk.duration_sec >= 12.0 and len(chunk_words) <= 15
-                    if echo_ratio >= 0.45 or (collapsed_long_chunk and chunk_idx > 0):
-                        retry_segs, retry_words, retry_info, retry_tail_rec = _decode_chunk(None)
-                        if len(retry_words) > len(chunk_words):
-                            chunk_segs, chunk_words, info, chunk_tail_rec = (
-                                retry_segs,
-                                retry_words,
-                                retry_info,
-                                retry_tail_rec,
+                        if len(r_words) > len(chunk_words):
+                            vad_retried_regions += 1
+                            chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = (
+                                r_segs,
+                                r_words,
+                                r_info,
+                                r_tail,
+                                r_unaligned,
                             )
 
                 if chunk_idx == 0:
@@ -350,22 +486,29 @@ class WhisperEngine(ASREngine):
                     detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
 
                 raw_segments.extend(chunk_segs)
-                all_words.extend(chunk_words)
+                if chunk_idx == 0:
+                    all_words.extend(chunk_words)
+                else:
+                    all_words = deduplicate_overlap_words(all_words, chunk_words, boundary_sec=chunk.core_start_sec)
+
                 if chunk_tail_rec:
                     tail_recovered = True
+                if chunk_unaligned:
+                    any_unaligned = True
 
         transcribe_sec = time.perf_counter() - t_transcribe_start
-        raw_text = " ".join(s.text for s in raw_segments if s.text).strip()
+        raw_text = " ".join(w.text for w in all_words).strip()
 
         limitations = [
-            "Whisper Large-v3 uses cross-attention DTW for word timings; English-only forced aligners are not used for Marathi/Hindi."
+            f"Verified CTranslate2 backend on {self.device.upper()} ({self.compute_type}) with initial_prompt=None.",
+            "English-only forced aligners are excluded for Marathi/Hindi/Hinglish.",
         ]
         if tail_recovered:
-            limitations.append(
-                "Detected Whisper 224-token Devanagari window truncation on a dense segment and automatically recovered the trailing speech window."
-            )
-        if any(w.source == "estimated_segment_only" for w in all_words):
-            limitations.append("Some segments lacked token-level DTW timings and fell back to flagged segment spans.")
+            limitations.append("Recovered truncated trailing speech on dense 224-token segment.")
+        if vad_retried_regions:
+            limitations.append(f"Retried {vad_retried_regions} chunk(s) without VAD after detecting uncovered audio energy.")
+        if any_unaligned:
+            limitations.append("Some segments lacked word-level DTW timestamps and are marked 'segment_unaligned'.")
 
         return TranscriptionResult(
             engine=self.engine_id,
@@ -385,9 +528,10 @@ class WhisperEngine(ASREngine):
             metadata={
                 "beam_size": beam_size,
                 "vad_filter": vad_filter,
-                "use_batched": self.use_batched and vad_filter,
-                "initial_prompt_used": initial_prompt is not None,
+                "vad_retried_regions": vad_retried_regions,
+                "initial_prompt_used": False,
                 "tail_recovered": tail_recovered,
+                "chunk_overlap_sec": 0.75 if len(chunks) > 1 else 0.0,
             },
         )
 

@@ -1,47 +1,43 @@
 # Subtitle Studio (Local Indian-Language Subtitle Generator)
 
-A local-first web application for generating, editing, previewing, and exporting accurate **Marathi, Hindi, English, and Hinglish** subtitles on your own computer.
+A local-first web application for generating, aligning, syntactically segmenting, editing, and exporting accurate **Marathi, Hindi, English, and Hinglish** subtitles on your own hardware.
 
 ## Key Capabilities
-- **Modular ASR Engines**:
-  - **Whisper Large-v3 (`faster-whisper` on CUDA)**: Multilingual GPU inference with language-aware code-switching prompts, silence-aware chunk splitting (prevents Devanagari decoder truncation), persistent model caching, and configurable precision (`int8_float16` default for 4 GB VRAM, `float16`, `int8`).
-  - **AI4Bharat IndicConformer ONNX (`marathi`, `hindi`)**: MIT-licensed ONNX Conformer CTC model (`OpenVoiceOS/ai4bharat-indicconformer-mr-onnx`, `hi-onnx`) delivering higher Marathi/Hindi Devanagari accuracy, 8x–18x faster inference, and CTC frame-level token timestamps. *(Limitation: outputs Devanagari only without Roman English or punctuation.)*
-  - **Whisper-Hindi2Hinglish-Swift (`hinglish_ct2`)**: Apache-2.0 Roman Hinglish CTranslate2 model tuned for fast Hindi-English Roman transcription. *(Limitation: Whisper-base size fine-tuned on Hindi; not suitable for Marathi.)*
-- **Word-Level Timestamps & Smart Segmentation**:
-  - Validates and repairs zero-duration tokens, overlaps, and anomalous trailing stretches.
-  - Builds single-line subtitle cues strictly from word timestamps using configurable max words per cue (default `4`), pause detection (`0.35s`), sentence/clause punctuation, reading speed (`18 chars/s`), and orphan-word protection.
-  - Supports instant **Re-split** (`POST /api/jobs/{id}/resegment`) when changing words-per-line or script mode without re-running ASR.
-- **Language & Script Modes**:
-  - **Native script**: Devanagari for Marathi/Hindi + Roman script preserved for English terms.
-  - **Roman Hinglish**: Natural phonetic Roman script for Marathi/Hindi with English words preserved.
-  - **Optional Safe Correction Layer**: Conservative dictionary normalization for unambiguous Devanagari-transliterated English terms and Marathi/Hindi spelling bleeds — never translates, rewrites, or drops unclear speech, and always preserves the raw ASR transcript.
-- **Media Preview, Diagnostics & Export**:
-  - Built-in video/audio player synchronized with live active subtitle cue highlighting and click-to-seek rows.
-  - Real per-stage timings (audio extraction, cache status, model load, transcription, RTF, alignment, segmentation, GPU VRAM telemetry).
-  - Exports **SRT**, **VTT** (comma-safe), **ASS**, and **JSON**.
+- **Language-Specific ASR Routing (No Hardcoded Prompts or Vocabulary Lists)**:
+  - **Auto-Route (Default)**: Routes **Marathi** to AI4Bharat IndicConformer ONNX CUDA, **Hindi** / **English** to Whisper Large-v3 (`faster-whisper` CUDA without biasing prompts), and **Hinglish** to Oriserve `Whisper-Hindi2Hinglish-Apex` CT2 (`abhayhadez/anchor-hinglish-apex-ct2`). When `language=auto` is selected, a fast acoustic language probe selects the pipeline without overriding explicit user choices.
+  - **Dual-Model Comparison Mode**: For Marathi, runs AI4Bharat IndicConformer + Whisper Large-v3 (or for Hindi/Hinglish, Whisper Large-v3 + Hinglish-Apex CT2), merges via temporal + phonological grapheme alignment without dictionary tables, and preserves both raw candidates for instant switching.
+  - **Overlapping Chunking & VAD Retry**: Splits long audio into overlapping chunks (`0.75s` overlap on mid-speech cuts), deduplicates boundary words, and retries silence-skipped chunks with `vad_filter=False` when frame RMS energy confirms active speech.
+- **Audio Quality Probe & Optional Non-Destructive Enhancement**:
+  - Measures RMS dBFS, peak dBFS, clipping ratio, noise floor, and estimated SNR before ASR.
+  - Supports **Auto** (EBU R128 loudness normalization on quiet tracks, `PyRNNoise` denoising on noisy tracks with SNR `< 16 dB`), **Off** (raw WAV untouched), and **Enhance** (denoised + normalized cached copy, preserving raw source audio).
+- **Word-Level Timing & Acoustic Forced Alignment**:
+  - Extracts IndicConformer CTC token start/end frame spans directly from `encoder_out` (`40ms` step) rather than fixed word-duration estimates.
+  - Refines Devanagari and Latin word timings via Meta `MMS_FA` (`torchaudio.pipelines.MMS_FA`) when `enable_forced_alignment` is enabled and speech signal is present.
+  - Explicitly logs repaired zero-durations, overlaps, tail caps, and `segment_unaligned` cases in `alignment_report`.
+- **Word-Invariant Punctuation, Pure Grapheme Script Modes & Syntactic Segmentation**:
+  - Restores sentence and clause punctuation locally via `1-800-BAD-CODE/punct_cap_seg_47_language` ONNX (`pcs_47lang`) without adding, dropping, or rewriting spoken words.
+  - Supports **6 Script Modes** (`marathi_native`, `marathi_roman`, `hindi_native`, `hindi_roman`, `english`, `hinglish`) via pure grapheme transliteration rules (including Marathi `ळ`, `ऱ`, `ज्ञ -> dny`, `ॅ`/`ॉ`, and medial schwa deletion).
+  - Segments cues using **Stanford Stanza** Universal Dependencies (`mr`, `hi`, `en` + code-switched English span enrichment) and dynamic programming (`4` words ideal, `5` strict max), with deterministic prosody/punctuation DP fallback.
+- **Project Management & Word-Level Timeline Editor**:
+  - SQLite-backed Recent Projects (`New`, `Open/Edit`, `Rename`, `Delete`, auto-save, crash recovery via `reconcile_projects()`).
+  - Interactive HTML/CSS/JS editor with waveform + subtitle cue canvas (`zoom`, `seek`), word-chip inspection/edit/delete/play/move (`← Cue` / `Cue →`), split cue at playhead, merge cues, undo/redo, Find & Replace, candidate/script switching without re-running ASR, and **SRT / VTT / ASS / JSON** export.
 
-## Requirements
-- Windows 10/11 64-bit
-- Python 3.11+ (tested on Python 3.13.5)
-- NVIDIA GPU + compatible NVIDIA driver + CUDA 12 cuBLAS DLLs (`app/main.py` automatically registers `ctranslate2`/`nvidia` DLL paths on Windows)
-- FFmpeg & FFprobe available on `PATH`
+## Requirements & Local Models
+- Windows 10/11 64-bit, Python 3.11+ (tested on Python 3.13.5), NVIDIA GPU + CUDA 12 libraries + FFmpeg/FFprobe on `PATH`.
+- Local model artifacts are stored under `storage/models/` (`indicconformer-mr-onnx`, `indicconformer-hi-onnx`, `pcs_47lang`, `anchor-hinglish-apex-ct2`, `stanza/{mr,hi,en}`, `torch/hub/checkpoints`).
 
 ## Running on Windows
 1. Confirm `ffmpeg -version` and `nvidia-smi` work.
-2. Run `run_windows.bat` (creates `.venv`, installs `requirements.txt`, defaults `WHISPER_COMPUTE_TYPE=int8_float16` for 4 GB VRAM safety, and starts `uvicorn` at `http://127.0.0.1:8000`).
+2. Run `run_windows.bat` (or activate `.venv` and run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`).
 3. Open `http://127.0.0.1:8000`.
 
-## Running Accuracy Benchmarks & Tests
-- Run unit and API regression tests:
+## Tests & Benchmarks
+- Run unit and API tests:
   ```powershell
   .\.venv\Scripts\python.exe -m pytest -v
   ```
-- Run the evaluation suite (`eval/references/sample_suite.json`) across engines:
+- Run evaluation across real benchmark recordings (`eval/references/sample_suite.json`):
   ```powershell
-  .\.venv\Scripts\python.exe -m eval.runner --engines whisper indic_conformer hinglish_ct2
+  .\.venv\Scripts\python.exe -m eval.runner --engines auto_route whisper indic_conformer hinglish_apex
   ```
-  Results are printed to console and written to `storage/exports/eval_report.json`.
-
-## Alignment & Model Limitations
-- English-only forced aligners (e.g., WhisperX English Wav2Vec2) are intentionally **not** applied to Marathi, Hindi, or Hinglish audio. Word timings come directly from Whisper cross-attention DTW or IndicConformer CTC frame posteriors.
-- On 4 GB GPUs (e.g., RTX 2050), keep `WHISPER_COMPUTE_TYPE=int8_float16` when running Whisper Large-v3.
+  Outputs console metrics and writes `storage/exports/eval_report.json`. Missing non-template audio prerequisites fail explicitly instead of silently passing.

@@ -4,9 +4,9 @@ let currentJob = null;
 let currentProjectId = null;
 let currentProjectName = '';
 let currentProjectDetectedLanguage = '';
+let currentDurationSec = 0;
 let segments = [];
 let pollHandle = null;
-let terminologyEntries = [];
 
 let saveDebounceTimer = null;
 let hasUnsavedChanges = false;
@@ -16,11 +16,22 @@ let pendingRenameId = null;
 let pendingDeleteId = null;
 let allProjectsCache = [];
 
+// Word-level editor & Undo/Redo & Timeline state
+let selectedWordLoc = null; // { cueIdx, wordIdx }
+let undoStack = [];
+let redoStack = [];
+let waveformPeaks = [];
+let findQuery = '';
+let findMatches = [];
+let findCursor = -1;
+
 const ENGINE_NOTES = {
-  compare: "Marathi pairs AI4Bharat + Whisper Large-v3; Hindi & Hinglish pair Whisper Large-v3 (HI) + Hinglish-Swift-CT2, preserving both raw transcripts, flagging disagreements, and keeping English terms in Roman script.",
-  whisper: "Whisper Large-v3 preserves Roman English in Marathi/Hindi sentences and outputs punctuation. Uses language-aware prompts & tail recovery on GPU.",
-  indic_conformer: "AI4Bharat IndicConformer (ONNX) delivers high Marathi/Hindi Devanagari accuracy & fast CTC frame timings. Enable Roman English preservation to normalize technical terms.",
-  hinglish_ct2: "Whisper-Hindi2Hinglish-Swift (CT2) is a fast Apache-2.0 Roman Hinglish model tuned for Hindi-English speech (not recommended for Marathi).",
+  auto_route: 'Routes Marathi -> AI4Bharat IndicConformer ONNX; Hindi & English -> Whisper Large-v3 (no prompt injection); Hinglish -> Whisper-Hindi2Hinglish-Apex (CT2).',
+  compare: 'Runs two independent ASR models, preserves both raw transcripts untouched, aligns temporally, and flags disagreements.',
+  indic_conformer: 'AI4Bharat IndicConformer ONNX CTC (fp32 CUDA when available). Emits quantized CTC frames & supports acoustic MMS_FA refinement.',
+  whisper: 'Whisper Large-v3 CUDA with initial_prompt=None, 0.75s chunk overlap deduplication, and audio-energy VAD safety retry.',
+  hinglish_apex: 'Oriserve Whisper-Hindi2Hinglish-Apex (CT2 Whisper-Large-v3-Turbo fine-tune) for conversational Hinglish & Indian-accented English.',
+  hinglish_ct2: 'Legacy Whisper-Hindi2Hinglish-Swift (CT2 Whisper-base) retained for baseline comparison.',
 };
 
 async function initConfig() {
@@ -29,35 +40,59 @@ async function initConfig() {
     if (res.ok) {
       const data = await res.json();
       const s = data.settings || {};
-      if (s.engine) $('engine').value = s.engine;
-      if (s.script_mode) $('scriptMode').value = s.script_mode;
+      if (s.engine && $('engine').querySelector(`option[value="${s.engine}"]`)) $('engine').value = s.engine;
+      if (s.script_mode && $('scriptMode').querySelector(`option[value="${s.script_mode}"]`)) $('scriptMode').value = s.script_mode;
+      if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) $('audioEnhancement').value = s.audio_enhancement;
       if (s.max_words_per_line) $('maxWords').value = String(s.max_words_per_line);
       if (s.compute_type) $('computeType').value = s.compute_type;
       if (s.beam_size) $('beamSize').value = String(s.beam_size);
       if (typeof s.vad_filter === 'boolean') $('vadFilter').checked = s.vad_filter;
-      if (typeof s.use_correction === 'boolean') $('useCorrection').checked = s.use_correction;
-      if (typeof s.preserve_terminology === 'boolean') $('preserveTerminology').checked = s.preserve_terminology;
-      if (s.custom_vocab) $('customVocab').value = s.custom_vocab;
-
-      if (data.gpu && data.gpu.available) {
-        $('gpuStatusPill').textContent = `${data.gpu.name} · ${data.gpu.memory_free_mb}MB free`;
-        $('deviceBadge').textContent = 'CUDA GPU';
-      } else {
-        $('gpuStatusPill').textContent = 'CPU / No CUDA GPU';
-      }
+      if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
+      if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
       updateEngineNotice();
     }
+    const hRes = await fetch('/api/health');
+    if (hRes.ok) {
+      const h = await hRes.json();
+      const gpu = h.gpu || {};
+      if (gpu.available) {
+        const freeMb = gpu.memory_free_mb ?? gpu.memory_total_mb;
+        const ortCuda = Array.isArray(h.ort_providers) && h.ort_providers.includes('CUDAExecutionProvider');
+        $('gpuStatusPill').textContent = `${gpu.name} · ${freeMb}MB free${ortCuda ? ' · ORT+CT2 CUDA' : ''}`;
+        $('deviceBadge').textContent = ortCuda ? 'CUDA (CT2+ORT)' : 'CUDA (CT2)';
+      } else {
+        $('gpuStatusPill').textContent = `${(h.device || 'cpu').toUpperCase()} mode`;
+        $('deviceBadge').textContent = 'CPU MODE';
+      }
+    }
   } catch (_) {}
-  loadTerminology();
-  routeFromHash();
+}
+
+function cloneSegments(list) {
+  return JSON.parse(JSON.stringify(list || []));
+}
+
+function pushUndoSnapshot() {
+  undoStack.push({
+    segments: cloneSegments(segments),
+    selectedWordLoc: selectedWordLoc ? { ...selectedWordLoc } : null,
+  });
+  if (undoStack.length > 60) undoStack.shift();
+  redoStack = [];
+  updateUndoButtons();
+}
+
+function updateUndoButtons() {
+  $('undoBtn').disabled = undoStack.length === 0;
+  $('redoBtn').disabled = redoStack.length === 0;
 }
 
 function setSaveState(state, label) {
-  const badge = $('saveStatus');
-  if (!badge) return;
-  badge.classList.remove('saved', 'saving', 'error');
-  badge.classList.add(state);
-  badge.textContent = label;
+  const el = $('saveStatus');
+  el.classList.remove('saving', 'error');
+  if (state === 'saving') el.classList.add('saving');
+  if (state === 'error') el.classList.add('error');
+  el.textContent = label;
 }
 
 function buildSavePayload() {
@@ -75,9 +110,9 @@ function buildSavePayload() {
     source_candidate: $('liveCandidate').value,
     max_words_per_line: Number($('liveMaxWords').value) || 4,
     settings: {
-      preserve_terminology: $('preserveTerminology').checked,
-      use_correction: $('useCorrection').checked,
-      custom_vocab: $('customVocab').value,
+      audio_enhancement: $('audioEnhancement').value,
+      enable_punctuation: $('enablePunctuation').checked,
+      enable_forced_alignment: $('enableForcedAlignment').checked,
     },
   };
 }
@@ -166,13 +201,13 @@ document.addEventListener('visibilitychange', () => {
 });
 
 function releaseMediaHandles() {
-  const vid = $('videoPlayer');
-  const aud = $('audioPlayer');
-  [vid, aud].forEach(el => {
-    if (!el) return;
+  ['videoPlayer', 'audioPlayer'].forEach((id) => {
+    const el = $(id);
     try { el.pause(); } catch (_) {}
-    el.removeAttribute('src');
-    try { el.load(); } catch (_) {}
+    if (el.src) {
+      el.removeAttribute('src');
+      try { el.load(); } catch (_) {}
+    }
     el.classList.add('hidden');
   });
   $('mediaPreviewWrap').classList.add('hidden');
@@ -180,8 +215,9 @@ function releaseMediaHandles() {
 
 function setActiveNav(mode) {
   ['navNew', 'navProjects', 'navEditor'].forEach(id => $(id).classList.remove('active'));
-  $('setupSection').classList.add('hidden');
   $('projectsView').classList.add('hidden');
+  $('setupSection').classList.add('hidden');
+  $('progressPanel').classList.add('hidden');
   $('editorPanel').classList.add('hidden');
 
   if (mode === 'projects') {
@@ -196,13 +232,13 @@ function setActiveNav(mode) {
     $('topEyebrow').textContent = 'SUBTITLE PROJECT EDITOR';
     $('topTitle').textContent = currentProjectName || 'Subtitle editor';
     $('editorProjectTitle').textContent = currentProjectName || 'Subtitle editor & preview';
-    $('topSubhead').textContent = 'Edit cues and timestamps directly — changes auto-save to project storage.';
+    $('topSubhead').textContent = 'Word-level subtitle editing & timeline — changes auto-save to project storage.';
   } else {
     $('navNew').classList.add('active');
     $('setupSection').classList.remove('hidden');
     $('topEyebrow').textContent = 'LOCAL TRANSCRIPTION WORKSPACE';
     $('topTitle').textContent = 'Generate subtitles';
-    $('topSubhead').textContent = 'Marathi, Hindi, English, and Hinglish subtitles with mixed-script terminology & model comparison.';
+    $('topSubhead').textContent = 'Accuracy-first Marathi, Hindi, English, and Hinglish subtitles with acoustic alignment & syntactic phrasing.';
   }
 }
 
@@ -216,6 +252,7 @@ async function navigateTo(mode, updateHash = true) {
   } else if (mode === 'editor' && (currentProjectId || segments.length)) {
     if (updateHash && currentProjectId) history.replaceState(null, '', `#project=${currentProjectId}`);
     setActiveNav('editor');
+    drawTimeline();
   } else {
     if (updateHash) history.replaceState(null, '', '#workspace');
     setActiveNav('new');
@@ -385,6 +422,20 @@ function renderProjectsTable(projects, query, warnings) {
   });
 }
 
+async function loadWaveform(projectId) {
+  waveformPeaks = [];
+  if (!projectId) return;
+  try {
+    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/waveform?buckets=260`);
+    if (res.ok) {
+      const data = await res.json();
+      waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
+      if (data.duration) currentDurationSec = Number(data.duration);
+      drawTimeline();
+    }
+  } catch (_) {}
+}
+
 async function openProject(projectId, touch = true, updateHash = true) {
   await flushPendingSave();
   $('errorBox').classList.add('hidden');
@@ -396,13 +447,18 @@ async function openProject(projectId, touch = true, updateHash = true) {
     currentProjectId = proj.id;
     currentProjectName = proj.name;
     currentProjectDetectedLanguage = proj.language || '';
+    currentDurationSec = Number(proj.duration || 0);
     currentJob = proj.last_job_id || null;
     hasUnsavedChanges = false;
     latestSaveSeq = 0;
+    undoStack = [];
+    redoStack = [];
+    selectedWordLoc = null;
+    updateUndoButtons();
+    $('wordInspector').classList.add('hidden');
 
     if (updateHash) history.replaceState(null, '', `#project=${proj.id}`);
 
-    // If still transcribing, switch to workspace progress view and resume polling
     if (proj.status === 'processing' || proj.status === 'queued') {
       setActiveNav('new');
       $('progressPanel').classList.remove('hidden');
@@ -416,6 +472,7 @@ async function openProject(projectId, touch = true, updateHash = true) {
 
     $('progressPanel').classList.add('hidden');
     segments = Array.isArray(proj.segments) ? proj.segments : [];
+    ensureCueWords();
     const orig = proj.original_transcript || {};
 
     if (proj.requested_language && $('language').querySelector(`option[value="${proj.requested_language}"]`)) {
@@ -425,12 +482,17 @@ async function openProject(projectId, touch = true, updateHash = true) {
     }
 
     const s = proj.settings || {};
-    if (typeof s.preserve_terminology === 'boolean') $('preserveTerminology').checked = s.preserve_terminology;
-    if (typeof s.use_correction === 'boolean') $('useCorrection').checked = s.use_correction;
-    if (typeof s.custom_vocab === 'string') $('customVocab').value = s.custom_vocab;
+    if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) {
+      $('audioEnhancement').value = s.audio_enhancement;
+    }
+    if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
+    if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
 
-    $('liveCandidate').value = proj.source_candidate || orig.source_candidate || 'merged';
-    $('liveScriptMode').value = proj.script_mode || orig.script_mode || 'marathi_native';
+    const cand = proj.source_candidate || orig.source_candidate || 'merged';
+    if ($('liveCandidate').querySelector(`option[value="${cand}"]`)) $('liveCandidate').value = cand;
+    const sm = proj.script_mode || orig.script_mode || 'marathi_native';
+    const mappedSm = sm === 'roman_hinglish' ? 'hinglish' : sm;
+    if ($('liveScriptMode').querySelector(`option[value="${mappedSm}"]`)) $('liveScriptMode').value = mappedSm;
     $('liveMaxWords').value = String(proj.max_words_per_line || orig.max_words_per_line || 4);
 
     const langLabel = (proj.language || proj.requested_language || 'unknown').toUpperCase();
@@ -448,13 +510,12 @@ async function openProject(projectId, touch = true, updateHash = true) {
     renderComparison({
       ...orig,
       script_text: proj.final_transcript_text || orig.script_text,
-      use_correction: Boolean(s.use_correction),
-      mixed_script_normalized: orig.mixed_script_normalized,
     });
     renderDiagnostics(orig);
 
     if (!proj.media_missing && !proj.folder_missing) {
       setupMediaPlayer({ id: proj.id, is_video: proj.is_video, mediaUrl: `/api/projects/${proj.id}/media` });
+      loadWaveform(proj.id);
     } else {
       releaseMediaHandles();
     }
@@ -465,6 +526,23 @@ async function openProject(projectId, touch = true, updateHash = true) {
     showError(err.message, false);
     await navigateTo('projects', true);
   }
+}
+
+function ensureCueWords() {
+  segments.forEach((seg) => {
+    if (!Array.isArray(seg.words) || !seg.words.length) {
+      const toks = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
+      const s = Number(seg.start) || 0;
+      const e = Math.max(s + 0.05, Number(seg.end) || (s + 0.5));
+      seg.words = toks.map((t) => ({
+        start: s,
+        end: e,
+        text: t,
+        source: 'segment_unaligned',
+        is_estimated: true,
+      }));
+    }
+  });
 }
 
 function openRenameDialog(projectId, currentName) {
@@ -549,84 +627,19 @@ $('deleteConfirmBtn').addEventListener('click', async () => {
   }
 });
 
-async function loadTerminology() {
-  try {
-    const res = await fetch('/api/terminology');
-    if (!res.ok) return;
-    const data = await res.json();
-    terminologyEntries = data.entries || [];
-    renderTerminology();
-  } catch (_) {}
-}
-
-function renderTerminology() {
-  $('dictCount').textContent = String(terminologyEntries.length);
-  const list = $('dictList');
-  list.innerHTML = '';
-  terminologyEntries.forEach((entry, idx) => {
-    const chip = document.createElement('span');
-    chip.className = 'dict-chip';
-    const labelSpan = document.createElement('span');
-    const b = document.createElement('b');
-    b.textContent = entry.roman;
-    labelSpan.appendChild(b);
-    labelSpan.appendChild(document.createTextNode(` (${(entry.variants || []).slice(0, 2).join(', ')})`));
-    chip.appendChild(labelSpan);
-
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.textContent = '×';
-    del.title = 'Remove term';
-    del.addEventListener('click', async () => {
-      terminologyEntries.splice(idx, 1);
-      await saveTerminology();
-    });
-    chip.appendChild(del);
-    list.appendChild(chip);
-  });
-}
-
-async function saveTerminology() {
-  const res = await fetch('/api/terminology', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ entries: terminologyEntries }),
-  });
-  if (res.ok) {
-    const data = await res.json();
-    terminologyEntries = data.entries || terminologyEntries;
-    renderTerminology();
-  }
-}
-
-$('toggleDictBtn').addEventListener('click', () => {
-  $('dictEditorBody').classList.toggle('hidden');
-});
-
-$('addDictBtn').addEventListener('click', async () => {
-  const roman = $('dictRomanInput').value.trim();
-  const variants = $('dictVariantsInput').value.split(',').map(v => v.trim()).filter(Boolean);
-  if (!roman) return;
-  const existing = terminologyEntries.find(e => e.roman.toLowerCase() === roman.toLowerCase());
-  if (existing) {
-    existing.variants = Array.from(new Set([...(existing.variants || []), ...variants]));
-  } else {
-    terminologyEntries.unshift({ roman, variants });
-  }
-  $('dictRomanInput').value = '';
-  $('dictVariantsInput').value = '';
-  await saveTerminology();
-});
-
 function updateEngineNotice() {
   const eng = $('engine').value;
   $('engineNotice').textContent = ENGINE_NOTES[eng] || '';
-  if (eng === 'compare') {
-    $('engineHint').textContent = 'AI4Bharat + Whisper Comparison · Mixed-Script Terminology · Local Processing';
+  if (eng === 'auto_route') {
+    $('engineHint').textContent = 'Language-Routed ASR · Acoustic Forced Alignment · Syntactic Cues';
+  } else if (eng === 'compare') {
+    $('engineHint').textContent = 'Dual-Model Comparison · Independent Raw Transcripts · Disagreement Flags';
   } else if (eng === 'indic_conformer') {
-    $('engineHint').textContent = 'AI4Bharat IndicConformer ONNX · CTC timestamps · Marathi / Hindi';
+    $('engineHint').textContent = 'AI4Bharat IndicConformer ONNX · CTC Frames · Marathi / Hindi';
+  } else if (eng === 'hinglish_apex') {
+    $('engineHint').textContent = 'Oriserve Hinglish-Apex (CT2 Turbo) · Conversational Hinglish';
   } else if (eng === 'hinglish_ct2') {
-    $('engineHint').textContent = 'Whisper-Hindi2Hinglish-Swift (CT2) · Roman Hinglish · Hindi / English';
+    $('engineHint').textContent = 'Whisper-Hindi2Hinglish-Swift (CT2 Legacy)';
   } else {
     $('engineHint').textContent = `Whisper Large-v3 · ${$('computeType').value} · Beam ${$('beamSize').value}`;
   }
@@ -666,13 +679,13 @@ $('generateBtn').addEventListener('click', async () => {
   form.append('engine', $('engine').value);
   form.append('compare_models', $('engine').value === 'compare' ? 'true' : 'false');
   form.append('script_mode', $('scriptMode').value);
-  form.append('preserve_terminology', $('preserveTerminology').checked ? 'true' : 'false');
-  form.append('custom_vocab', $('customVocab').value);
+  form.append('audio_enhancement', $('audioEnhancement').value);
   form.append('max_words_per_line', $('maxWords').value);
   form.append('compute_type', $('computeType').value);
   form.append('beam_size', $('beamSize').value);
   form.append('vad_filter', $('vadFilter').checked ? 'true' : 'false');
-  form.append('use_correction', $('useCorrection').checked ? 'true' : 'false');
+  form.append('enable_punctuation', $('enablePunctuation').checked ? 'true' : 'false');
+  form.append('enable_forced_alignment', $('enableForcedAlignment').checked ? 'true' : 'false');
 
   try {
     const response = await fetch('/api/transcribe', { method: 'POST', body: form });
@@ -711,11 +724,7 @@ async function checkJob() {
         await openProject(job.project_id, false, true);
       } else {
         segments = job.result.segments || [];
-        $('liveCandidate').value = job.result.source_candidate || 'merged';
-        $('liveScriptMode').value = job.result.script_mode || 'marathi_native';
-        $('liveMaxWords').value = String(job.result.max_words_per_line || 4);
-        const langLabel = (job.result.language || 'unknown').toUpperCase();
-        $('resultMeta').textContent = `${job.filename} · ${langLabel} · ${segments.length} cues (${job.result.words?.length || 0} words)`;
+        ensureCueWords();
         renderSegments();
         renderComparison(job.result);
         renderDiagnostics(job.result);
@@ -736,23 +745,16 @@ async function checkJob() {
 }
 
 function renderComparison(result) {
-  $('compareWhisperText').textContent = result.whisper_raw_text || 'Not run in single-engine mode';
+  $('compareWhisperText').textContent = result.whisper_raw_text || 'Not run';
   if (result.hinglish_raw_text && !result.indic_raw_text) {
-    $('compareSecondaryLabel').textContent = 'HINGLISH-CT2 RAW TRANSCRIPT (UNALTERED)';
+    $('compareSecondaryLabel').textContent = 'HINGLISH CANDIDATE RAW TRANSCRIPT (UNALTERED)';
     $('compareIndicText').textContent = result.hinglish_raw_text;
   } else {
     $('compareSecondaryLabel').textContent = 'AI4BHARAT RAW TRANSCRIPT (UNALTERED)';
-    $('compareIndicText').textContent = result.indic_raw_text || 'Not run in single-engine mode';
+    $('compareIndicText').textContent = result.indic_raw_text || 'Not run';
   }
   $('compareFinalText').textContent = result.script_text || result.raw_text || '(empty)';
-
-  if (result.use_correction) {
-    $('finalCompareLabel').textContent = 'FINAL OUTPUT (MIXED-SCRIPT NORMALIZED + SAFE CLEANUP)';
-  } else if (result.mixed_script_normalized) {
-    $('finalCompareLabel').textContent = 'FINAL OUTPUT (MIXED-SCRIPT TERMINOLOGY NORMALIZED — RAW SPEECH PRESERVED)';
-  } else {
-    $('finalCompareLabel').textContent = 'FINAL OUTPUT (RAW ASR)';
-  }
+  $('finalCompareLabel').textContent = result.punctuated_text ? 'FINAL OUTPUT (WORD-INVARIANT PUNCTUATION + SCRIPT)' : 'FINAL TRANSCRIPT';
 
   const comp = result.comparison || {};
   const disagreements = comp.disagreements || [];
@@ -762,17 +764,15 @@ function renderComparison(result) {
   const dList = $('disagreementList');
   dList.innerHTML = '';
   if (!disagreements.length) {
-    dList.innerHTML = '<span style="font-size:10px;color:#7c7f8a">No disagreements flagged (single-engine run or full agreement).</span>';
+    dList.innerHTML = '<span style="font-size:10px;color:#7c7f8a">No disagreements flagged.</span>';
   } else {
     disagreements.forEach(d => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'disagree-pill';
-      if (d.reason === 'uncertain_terminology') {
-        btn.textContent = `[${timecode(d.start).slice(3, 8)}] Uncertain: "${d.indic_text}" (${d.whisper_text})`;
-      } else {
-        btn.textContent = `[${timecode(d.start).slice(3, 8)}] AI4B: "${d.indic_text}" vs Whisper: "${d.whisper_text}"`;
-      }
+      const pTxt = d.primary_text || d.indic_text || '—';
+      const sTxt = d.secondary_text || d.whisper_text || '—';
+      btn.textContent = `[${timecode(d.start).slice(3, 8)}] Primary: "${pTxt}" vs Secondary: "${sTxt}"`;
       btn.addEventListener('click', () => seekPlayer(d.start));
       dList.appendChild(btn);
     });
@@ -780,17 +780,23 @@ function renderComparison(result) {
 
   const tList = $('termChangeList');
   tList.innerHTML = '';
-  const changes = comp.terminology_changes || [];
+  const changes = comp.evidence_transfers || comp.terminology_changes || [];
   if (!changes.length) {
     tList.innerHTML = '<span style="font-size:10px;color:#7c7f8a">None</span>';
   } else {
     changes.forEach(c => {
       const span = document.createElement('span');
       span.className = 'term-pill';
-      span.textContent = `${c.original} → ${c.normalized} (${c.reason})`;
+      span.textContent = `${c.original} → ${c.selected || c.normalized} (${c.reason})`;
       tList.appendChild(span);
     });
   }
+}
+
+function getActiveMedia() {
+  const vid = $('videoPlayer');
+  const aud = $('audioPlayer');
+  return !vid.classList.contains('hidden') ? vid : aud;
 }
 
 function setupMediaPlayer(mediaInfo) {
@@ -805,24 +811,99 @@ function setupMediaPlayer(mediaInfo) {
   activePlayer.classList.remove('hidden');
   wrap.classList.remove('hidden');
 
+  activePlayer.onloadedmetadata = () => {
+    if (Number.isFinite(activePlayer.duration) && activePlayer.duration > 0) {
+      currentDurationSec = activePlayer.duration;
+      drawTimeline();
+    }
+  };
+
   activePlayer.ontimeupdate = () => {
     const t = activePlayer.currentTime;
     const idx = segments.findIndex(s => t >= s.start && t <= s.end);
     $('liveCaption').textContent = idx >= 0 ? segments[idx].text : '—';
     const rows = $('segmentsBody').querySelectorAll('tr');
     rows.forEach((tr, i) => tr.classList.toggle('active-cue', i === idx));
+
+    document.querySelectorAll('.word-chip').forEach((chip) => {
+      const ws = Number(chip.dataset.start);
+      const we = Number(chip.dataset.end);
+      chip.classList.toggle('active-word', t >= ws && t <= we);
+    });
+    drawTimeline();
   };
 }
 
-function seekPlayer(seconds) {
-  const vid = $('videoPlayer');
-  const aud = $('audioPlayer');
-  const active = !vid.classList.contains('hidden') ? vid : aud;
+function seekPlayer(seconds, autoPlay = true) {
+  const active = getActiveMedia();
   if (active && active.src) {
     active.currentTime = Math.max(0, Number(seconds) || 0);
-    active.play().catch(() => {});
+    if (autoPlay) active.play().catch(() => {});
+    drawTimeline();
   }
 }
+
+// ---------- Interactive Waveform & Cue Timeline ----------
+
+function drawTimeline() {
+  const canvas = $('timelineCanvas');
+  if (!canvas || $('editorPanel').classList.contains('hidden')) return;
+  const scrollWrap = $('timelineScroll');
+  const zoom = Number($('timelineZoom').value) || 1;
+  const baseWidth = Math.max(700, scrollWrap.clientWidth || 880);
+  const width = Math.round(baseWidth * zoom);
+  if (canvas.width !== width) canvas.width = width;
+  const height = canvas.height;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, width, height);
+
+  const dur = Math.max(currentDurationSec || 0.1, segments.length ? segments[segments.length - 1].end : 1);
+
+  // Draw waveform envelope
+  if (waveformPeaks.length) {
+    ctx.fillStyle = '#2d3240';
+    const barW = width / waveformPeaks.length;
+    waveformPeaks.forEach((pk, idx) => {
+      const barH = Math.max(2, pk * (height * 0.56));
+      const x = idx * barW;
+      const y = (height - barH) / 2;
+      ctx.fillRect(x, y, Math.max(1, barW - 1), barH);
+    });
+  }
+
+  // Draw cue bands
+  const activeMedia = getActiveMedia();
+  const playT = activeMedia && activeMedia.src ? (activeMedia.currentTime || 0) : 0;
+  segments.forEach((seg) => {
+    const x1 = (Number(seg.start) / dur) * width;
+    const x2 = Math.max(x1 + 3, (Number(seg.end) / dur) * width);
+    const active = playT >= seg.start && playT <= seg.end;
+    ctx.fillStyle = active ? 'rgba(112, 199, 154, 0.30)' : 'rgba(130, 150, 195, 0.17)';
+    ctx.fillRect(x1, 4, x2 - x1, height - 8);
+    ctx.strokeStyle = active ? '#70c79a' : '#4a5266';
+    ctx.strokeRect(x1, 4, x2 - x1, height - 8);
+  });
+
+  // Draw playhead
+  const px = Math.min(width - 1, Math.max(0, (playT / dur) * width));
+  ctx.strokeStyle = '#f28b82';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(px, 0);
+  ctx.lineTo(px, height);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
+$('timelineZoom').addEventListener('change', drawTimeline);
+$('timelineCanvas').addEventListener('click', (e) => {
+  const rect = $('timelineCanvas').getBoundingClientRect();
+  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  const dur = Math.max(currentDurationSec || 0.1, segments.length ? segments[segments.length - 1].end : 1);
+  seekPlayer(ratio * dur, true);
+});
+
+// ---------- Timecode & Cue / Word Actions ----------
 
 function timecode(sec) {
   const totalMs = Math.max(0, Math.round((Number(sec) || 0) * 1000));
@@ -841,19 +922,358 @@ function parseTime(value) {
   return Number.isFinite(val) ? Math.max(0, val) : 0;
 }
 
+function syncCueTextFromWords(cue) {
+  cue.text = (cue.words || []).map(w => w.text.trim()).filter(Boolean).join(' ').trim();
+  if (cue.words && cue.words.length) {
+    const validStarts = cue.words.map(w => Number(w.start)).filter(Number.isFinite);
+    const validEnds = cue.words.map(w => Number(w.end)).filter(Number.isFinite);
+    if (validStarts.length && validEnds.length) {
+      cue.start = Math.min(...validStarts);
+      cue.end = Math.max(cue.start + 0.05, Math.max(...validEnds));
+    }
+  }
+}
+
+function selectWord(cueIdx, wordIdx) {
+  const cue = segments[cueIdx];
+  const w = cue && cue.words && cue.words[wordIdx];
+  if (!w) return;
+  selectedWordLoc = { cueIdx, wordIdx };
+  $('wordInspector').classList.remove('hidden');
+  $('selectedWordInput').value = w.text;
+  $('selectedWordTime').textContent = `${Number(w.start).toFixed(2)}s -> ${Number(w.end).toFixed(2)}s (${w.source || 'asr'})`;
+  $('moveWordPrevBtn').disabled = cueIdx === 0 && wordIdx > 0 ? false : (cueIdx === 0 && wordIdx === 0);
+  $('moveWordNextBtn').disabled = cueIdx >= segments.length - 1 && wordIdx >= cue.words.length - 1;
+  renderSegments();
+  seekPlayer(w.start, false);
+}
+
+$('playWordBtn').addEventListener('click', () => {
+  if (!selectedWordLoc) return;
+  const w = segments[selectedWordLoc.cueIdx]?.words?.[selectedWordLoc.wordIdx];
+  if (w) seekPlayer(w.start, true);
+});
+
+$('selectedWordInput').addEventListener('change', () => {
+  if (!selectedWordLoc) return;
+  const cue = segments[selectedWordLoc.cueIdx];
+  const w = cue?.words?.[selectedWordLoc.wordIdx];
+  if (!w) return;
+  const val = $('selectedWordInput').value.trim();
+  if (!val || val === w.text) return;
+  pushUndoSnapshot();
+  const parts = val.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) {
+    w.text = parts[0];
+  } else {
+    // User split/expanded a single word into multiple words: preserve original span explicitly without fake per-word timings
+    const spanS = Number(w.start);
+    const spanE = Number(w.end);
+    const inserted = parts.map((p) => ({
+      start: spanS,
+      end: spanE,
+      text: p,
+      source: 'user_edited',
+      is_estimated: true,
+    }));
+    cue.words.splice(selectedWordLoc.wordIdx, 1, ...inserted);
+  }
+  syncCueTextFromWords(cue);
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(400);
+});
+
+$('deleteWordBtn').addEventListener('click', () => {
+  if (!selectedWordLoc) return;
+  const { cueIdx, wordIdx } = selectedWordLoc;
+  const cue = segments[cueIdx];
+  if (!cue?.words?.[wordIdx]) return;
+  pushUndoSnapshot();
+  cue.words.splice(wordIdx, 1);
+  if (!cue.words.length) {
+    segments.splice(cueIdx, 1);
+    selectedWordLoc = null;
+    $('wordInspector').classList.add('hidden');
+  } else {
+    syncCueTextFromWords(cue);
+    selectedWordLoc = { cueIdx, wordIdx: Math.min(wordIdx, cue.words.length - 1) };
+  }
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+});
+
+$('moveWordPrevBtn').addEventListener('click', () => {
+  if (!selectedWordLoc) return;
+  const { cueIdx, wordIdx } = selectedWordLoc;
+  if (cueIdx <= 0 || !segments[cueIdx]?.words?.length) return;
+  pushUndoSnapshot();
+  const moving = segments[cueIdx].words.splice(wordIdx, 1)[0];
+  segments[cueIdx - 1].words.push(moving);
+  syncCueTextFromWords(segments[cueIdx - 1]);
+  if (!segments[cueIdx].words.length) {
+    segments.splice(cueIdx, 1);
+  } else {
+    syncCueTextFromWords(segments[cueIdx]);
+  }
+  selectedWordLoc = { cueIdx: cueIdx - 1, wordIdx: segments[cueIdx - 1].words.length - 1 };
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+});
+
+$('moveWordNextBtn').addEventListener('click', () => {
+  if (!selectedWordLoc) return;
+  const { cueIdx, wordIdx } = selectedWordLoc;
+  if (cueIdx >= segments.length - 1 || !segments[cueIdx]?.words?.length) return;
+  pushUndoSnapshot();
+  const moving = segments[cueIdx].words.splice(wordIdx, 1)[0];
+  segments[cueIdx + 1].words.unshift(moving);
+  syncCueTextFromWords(segments[cueIdx + 1]);
+  let targetCueIdx = cueIdx + 1;
+  if (!segments[cueIdx].words.length) {
+    segments.splice(cueIdx, 1);
+    targetCueIdx = cueIdx;
+  } else {
+    syncCueTextFromWords(segments[cueIdx]);
+  }
+  selectedWordLoc = { cueIdx: targetCueIdx, wordIdx: 0 };
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+});
+
+$('splitCueBtn').addEventListener('click', () => {
+  if (!segments.length) return;
+  const active = getActiveMedia();
+  const playT = active && active.src ? (active.currentTime || 0) : 0;
+
+  let cueIdx = selectedWordLoc ? selectedWordLoc.cueIdx : segments.findIndex(s => playT >= s.start && playT <= s.end);
+  if (cueIdx < 0) cueIdx = 0;
+  const cue = segments[cueIdx];
+  ensureCueWords();
+  if (!cue || cue.words.length < 2) return;
+
+  let splitAt = selectedWordLoc && selectedWordLoc.cueIdx === cueIdx && selectedWordLoc.wordIdx > 0
+    ? selectedWordLoc.wordIdx
+    : cue.words.findIndex(w => w.start >= playT);
+  if (splitAt <= 0 || splitAt >= cue.words.length) {
+    splitAt = Math.max(1, Math.floor(cue.words.length / 2));
+  }
+
+  pushUndoSnapshot();
+  const leftWords = cue.words.slice(0, splitAt);
+  const rightWords = cue.words.slice(splitAt);
+  const leftCue = { start: leftWords[0].start, end: Math.max(leftWords[0].start + 0.05, leftWords[leftWords.length - 1].end), words: leftWords, text: '' };
+  const rightCue = { start: rightWords[0].start, end: Math.max(rightWords[0].start + 0.05, rightWords[rightWords.length - 1].end), words: rightWords, text: '' };
+  syncCueTextFromWords(leftCue);
+  syncCueTextFromWords(rightCue);
+  segments.splice(cueIdx, 1, leftCue, rightCue);
+  selectedWordLoc = null;
+  $('wordInspector').classList.add('hidden');
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+});
+
+$('addCueBtn').addEventListener('click', () => {
+  pushUndoSnapshot();
+  const active = getActiveMedia();
+  const lastEnd = segments.length ? Number(segments[segments.length - 1].end) : 0;
+  const s = (active && active.src && active.currentTime > 0) ? round3(active.currentTime) : round3(lastEnd + 0.1);
+  const e = round3(s + 1.5);
+  segments.push({
+    start: s,
+    end: e,
+    text: 'New subtitle',
+    words: [
+      { start: s, end: e, text: 'New', source: 'user_edited', is_estimated: true },
+      { start: s, end: e, text: 'subtitle', source: 'user_edited', is_estimated: true },
+    ],
+  });
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+});
+
+function round3(v) {
+  return Math.round((Number(v) || 0) * 1000) / 1000;
+}
+
+function mergeWithNextCue(idx) {
+  if (idx < 0 || idx >= segments.length - 1) return;
+  pushUndoSnapshot();
+  ensureCueWords();
+  const combinedWords = [...segments[idx].words, ...segments[idx + 1].words];
+  const mergedCue = { start: segments[idx].start, end: segments[idx + 1].end, words: combinedWords, text: '' };
+  syncCueTextFromWords(mergedCue);
+  segments.splice(idx, 2, mergedCue);
+  selectedWordLoc = null;
+  $('wordInspector').classList.add('hidden');
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+}
+
+function deleteCueAt(idx) {
+  if (idx < 0 || idx >= segments.length) return;
+  pushUndoSnapshot();
+  segments.splice(idx, 1);
+  selectedWordLoc = null;
+  $('wordInspector').classList.add('hidden');
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+}
+
 function moveCue(idx, delta) {
   const targetIdx = idx + delta;
   if (targetIdx < 0 || targetIdx >= segments.length) return;
+  pushUndoSnapshot();
   const tmp = segments[idx];
   segments[idx] = segments[targetIdx];
   segments[targetIdx] = tmp;
+  selectedWordLoc = null;
   renderSegments();
+  drawTimeline();
   scheduleAutoSave(250);
 }
+
+function doUndo() {
+  if (!undoStack.length) return;
+  redoStack.push({ segments: cloneSegments(segments), selectedWordLoc: selectedWordLoc ? { ...selectedWordLoc } : null });
+  const prev = undoStack.pop();
+  segments = prev.segments;
+  selectedWordLoc = prev.selectedWordLoc;
+  updateUndoButtons();
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+}
+
+function doRedo() {
+  if (!redoStack.length) return;
+  undoStack.push({ segments: cloneSegments(segments), selectedWordLoc: selectedWordLoc ? { ...selectedWordLoc } : null });
+  const nxt = redoStack.pop();
+  segments = nxt.segments;
+  selectedWordLoc = nxt.selectedWordLoc;
+  updateUndoButtons();
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(300);
+}
+
+$('undoBtn').addEventListener('click', doUndo);
+$('redoBtn').addEventListener('click', doRedo);
+document.addEventListener('keydown', (e) => {
+  if ($('editorPanel').classList.contains('hidden')) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+    if (document.activeElement?.tagName !== 'INPUT') {
+      e.preventDefault();
+      doUndo();
+    }
+  } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+    if (document.activeElement?.tagName !== 'INPUT') {
+      e.preventDefault();
+      doRedo();
+    }
+  }
+});
+
+// ---------- Find & Replace ----------
+
+function refreshFindMatches() {
+  findQuery = $('findInput').value.trim();
+  findMatches = [];
+  if (findQuery) {
+    const qLower = findQuery.toLowerCase();
+    segments.forEach((seg, ci) => {
+      if (String(seg.text || '').toLowerCase().includes(qLower)) {
+        findMatches.push(ci);
+      }
+    });
+  }
+  $('findCount').textContent = findQuery ? `${findMatches.length} cue match(es)` : '';
+}
+
+$('findInput').addEventListener('input', () => {
+  findCursor = -1;
+  refreshFindMatches();
+  renderSegments();
+});
+
+$('findNextBtn').addEventListener('click', () => {
+  refreshFindMatches();
+  if (!findMatches.length) return;
+  findCursor = (findCursor + 1) % findMatches.length;
+  const targetCueIdx = findMatches[findCursor];
+  const row = $('segmentsBody').querySelectorAll('tr')[targetCueIdx];
+  if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  seekPlayer(segments[targetCueIdx].start, false);
+});
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceTextPreservingTimings(seg, q, rep, onlyFirst) {
+  const re = new RegExp(escapeRegExp(q), onlyFirst ? 'i' : 'gi');
+  let replaced = false;
+  if (Array.isArray(seg.words) && seg.words.length) {
+    for (let i = 0; i < seg.words.length; i += 1) {
+      const wt = String(seg.words[i].text || '');
+      if (re.test(wt)) {
+        re.lastIndex = 0;
+        const newWt = wt.replace(re, rep).trim();
+        seg.words[i].text = newWt || wt;
+        seg.words[i].source = 'user_edited';
+        replaced = true;
+        if (onlyFirst) break;
+      }
+    }
+  }
+  if (!replaced) {
+    seg.text = String(seg.text || '').replace(re, rep);
+  } else {
+    seg.text = seg.words.map(w => w.text.trim()).filter(Boolean).join(' ').trim();
+  }
+}
+
+$('replaceOneBtn').addEventListener('click', () => {
+  const q = $('findInput').value;
+  const rep = $('replaceInput').value;
+  if (!q) return;
+  refreshFindMatches();
+  if (!findMatches.length) return;
+  const idx = findCursor >= 0 && findCursor < findMatches.length ? findMatches[findCursor] : findMatches[0];
+  pushUndoSnapshot();
+  replaceTextPreservingTimings(segments[idx], q, rep, true);
+  refreshFindMatches();
+  renderSegments();
+  scheduleAutoSave(350);
+});
+
+$('replaceAllBtn').addEventListener('click', () => {
+  const q = $('findInput').value;
+  const rep = $('replaceInput').value;
+  if (!q) return;
+  refreshFindMatches();
+  if (!findMatches.length) return;
+  pushUndoSnapshot();
+  findMatches.forEach((ci) => replaceTextPreservingTimings(segments[ci], q, rep, false));
+  refreshFindMatches();
+  renderSegments();
+  scheduleAutoSave(350);
+});
+
+// ---------- Render Table & Word Chips ----------
 
 function renderSegments() {
   const body = $('segmentsBody');
   body.innerHTML = '';
+  const qLower = (findQuery || '').toLowerCase();
+
   segments.forEach((seg, i) => {
     const tr = document.createElement('tr');
     const num = document.createElement('td');
@@ -887,23 +1307,113 @@ function renderSegments() {
     num.appendChild(ord);
     tr.appendChild(num);
 
-    [['start', 'time'], ['end', 'time'], ['text', 'text']].forEach(([key, cls]) => {
+    [['start', 'time'], ['end', 'time']].forEach(([key, cls]) => {
       const td = document.createElement('td');
       const input = document.createElement('input');
       input.className = cls;
-      input.value = key === 'text' ? seg[key] : timecode(seg[key]);
+      input.value = timecode(seg[key]);
       input.setAttribute('aria-label', `${key} for subtitle ${i + 1}`);
+      input.addEventListener('focus', () => { input.dataset.before = input.value; });
       input.addEventListener('input', () => {
-        seg[key] = key === 'text' ? input.value : parseTime(input.value);
-        scheduleAutoSave(key === 'text' ? 650 : 500);
+        seg[key] = parseTime(input.value);
+        drawTimeline();
+        scheduleAutoSave(500);
       });
       input.addEventListener('blur', () => {
-        seg[key] = key === 'text' ? input.value : parseTime(input.value);
+        if (input.dataset.before !== input.value) {
+          pushUndoSnapshot();
+        }
+        seg[key] = parseTime(input.value);
+        drawTimeline();
         if (hasUnsavedChanges) flushPendingSave();
       });
       td.appendChild(input);
       tr.appendChild(td);
     });
+
+    // Cue text input + interactive word chips
+    const tdTxt = document.createElement('td');
+    const txtInput = document.createElement('input');
+    txtInput.className = 'text';
+    txtInput.value = seg.text;
+    txtInput.setAttribute('aria-label', `text for subtitle ${i + 1}`);
+    txtInput.addEventListener('focus', () => { txtInput.dataset.before = txtInput.value; });
+    txtInput.addEventListener('input', () => {
+      seg.text = txtInput.value;
+      scheduleAutoSave(650);
+    });
+    txtInput.addEventListener('blur', () => {
+      const nextText = txtInput.value;
+      if (txtInput.dataset.before !== undefined && txtInput.dataset.before !== nextText) {
+        pushUndoSnapshot();
+        const toks = nextText.trim().split(/\s+/).filter(Boolean);
+        if (Array.isArray(seg.words) && seg.words.length === toks.length) {
+          toks.forEach((tk, wi) => { seg.words[wi].text = tk; });
+        } else {
+          // Different word count after freeform cue edit: preserve cue bounds explicitly without inventing fake sub-word splits
+          seg.words = toks.map((tk) => ({
+            start: Number(seg.start) || 0,
+            end: Number(seg.end) || 0,
+            text: tk,
+            source: 'user_edited',
+            is_estimated: true,
+          }));
+        }
+        renderSegments();
+      }
+      if (hasUnsavedChanges) flushPendingSave();
+    });
+    tdTxt.appendChild(txtInput);
+
+    if (Array.isArray(seg.words) && seg.words.length) {
+      const chipsWrap = document.createElement('div');
+      chipsWrap.className = 'word-chips';
+      seg.words.forEach((w, wi) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'word-chip';
+        btn.dataset.start = String(w.start);
+        btn.dataset.end = String(w.end);
+        if (w.is_estimated) btn.classList.add('estimated');
+        if (selectedWordLoc && selectedWordLoc.cueIdx === i && selectedWordLoc.wordIdx === wi) {
+          btn.classList.add('selected');
+        }
+        if (qLower && String(w.text || '').toLowerCase().includes(qLower)) {
+          btn.classList.add('match-hit');
+        }
+        btn.textContent = w.text;
+        btn.title = `${Number(w.start).toFixed(2)}s - ${Number(w.end).toFixed(2)}s (${w.source || 'asr'})`;
+        btn.addEventListener('click', () => selectWord(i, wi));
+        chipsWrap.appendChild(btn);
+      });
+      tdTxt.appendChild(chipsWrap);
+    }
+    tr.appendChild(tdTxt);
+
+    // Cue actions (Merge / Delete)
+    const tdAct = document.createElement('td');
+    tdAct.className = 'cue-actions-cell';
+    const wrap = document.createElement('div');
+    wrap.className = 'row-actions';
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'secondary small';
+    mergeBtn.textContent = 'Merge ↓';
+    mergeBtn.disabled = i >= segments.length - 1;
+    mergeBtn.addEventListener('click', () => mergeWithNextCue(i));
+
+    const delCueBtn = document.createElement('button');
+    delCueBtn.type = 'button';
+    delCueBtn.className = 'danger small';
+    delCueBtn.textContent = '×';
+    delCueBtn.title = 'Delete cue';
+    delCueBtn.addEventListener('click', () => deleteCueAt(i));
+
+    wrap.appendChild(mergeBtn);
+    wrap.appendChild(delCueBtn);
+    tdAct.appendChild(wrap);
+    tr.appendChild(tdAct);
+
     body.appendChild(tr);
   });
   $('segmentCount').textContent = `${segments.length} subtitle cues`;
@@ -911,19 +1421,20 @@ function renderSegments() {
 
 function renderDiagnostics(result) {
   const d = result.diagnostics || {};
+  const q = d.audio_quality || result.audio_quality || {};
   const gpuAfter = d.gpu_after && d.gpu_after.available
     ? `${d.gpu_after.memory_used_mb} / ${d.gpu_after.memory_total_mb} MB`
     : 'N/A';
 
   const items = [
     ['ENGINE / MODEL', `${d.engine || '-'} (${d.model_name || '-'})`],
-    ['DEVICE / PRECISION', `${(d.device || '-').toUpperCase()} · ${d.compute_type || '-'}`],
-    ['AUDIO DURATION', `${d.audio_duration_sec ?? 0}s`],
-    ['EXTRACT / CACHE', `${d.audio_extract_sec ?? 0}s (${d.audio_cache_hit ? 'hit' : 'miss'})`],
+    ['DEVICE / PROVIDER', `${(d.device || '-').toUpperCase()} · ${d.provider || d.compute_type || '-'}`],
+    ['AUDIO QUALITY', q.estimated_snr_db !== undefined ? `SNR ${q.estimated_snr_db}dB · ${q.rms_dbfs}dBFS (${d.audio_enhancement_applied || 'none'})` : `${d.audio_duration_sec ?? 0}s`],
+    ['EXTRACT / ENHANCE', `${d.audio_extract_sec ?? 0}s (${d.audio_cache_hit ? 'hit' : 'miss'}) + ${d.audio_enhance_sec ?? 0}s`],
     ['MODEL LOAD', `${d.model_load_sec ?? 0}s`],
     ['TRANSCRIBE TIME', `${d.transcribe_sec ?? 0}s (RTF ${d.realtime_factor ?? '-'})`],
-    ['ALIGN + SEGMENT', `${((d.alignment_sec || 0) + (d.segmentation_sec || 0)).toFixed(3)}s`],
-    ['TOTAL TIME', `${d.total_sec ?? 0}s`],
+    ['ALIGN / PUNCT / SEG', `${d.alignment_sec ?? 0}s / ${d.punctuation_sec ?? 0}s / ${d.segmentation_sec ?? 0}s`],
+    ['SEGMENTER / COVERAGE', `${d.segmentation_method || '-'} · ${Math.round((d.audio_coverage_ratio || 0) * 100)}%`],
     ['GPU MEMORY', gpuAfter],
     ['WORDS -> CUES', `${d.word_count ?? 0} -> ${d.cue_count ?? 0}`],
   ];
@@ -933,8 +1444,7 @@ function renderDiagnostics(result) {
   $('alignmentNotes').textContent = notes ? `Alignment: ${d.alignment_method}. ${notes}` : '';
 }
 
-// Auto-save language / settings edits when inside an active project
-['language', 'preserveTerminology', 'useCorrection', 'customVocab', 'liveScriptMode', 'liveMaxWords', 'liveCandidate'].forEach(id => {
+['language', 'audioEnhancement', 'enablePunctuation', 'enableForcedAlignment', 'liveScriptMode', 'liveMaxWords', 'liveCandidate'].forEach(id => {
   $(id).addEventListener('change', () => {
     if (currentProjectId && !$('editorPanel').classList.contains('hidden')) {
       scheduleAutoSave(300);
@@ -956,19 +1466,20 @@ $('resegmentBtn').addEventListener('click', async () => {
         source_candidate: $('liveCandidate').value,
         max_words_per_line: Number($('liveMaxWords').value),
         script_mode: $('liveScriptMode').value,
-        preserve_terminology: $('preserveTerminology').checked,
-        custom_vocab: $('customVocab').value,
-        use_correction: $('useCorrection').checked,
+        enable_punctuation: $('enablePunctuation').checked,
       }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Apply failed');
+    pushUndoSnapshot();
     segments = data.segments || [];
+    ensureCueWords();
     $('compareFinalText').textContent = data.script_text || '';
     if (data.comparison) {
       renderComparison({ ...data, script_text: data.script_text });
     }
     renderSegments();
+    drawTimeline();
     hasUnsavedChanges = false;
     setSaveState('saved', 'Saved');
     $('resultMeta').textContent = `Updated: ${segments.length} cues (${$('liveCandidate').value}, ${$('liveScriptMode').value}, ${$('liveMaxWords').value}w max)`;
@@ -1011,3 +1522,4 @@ function showError(message, showProgress = false) {
 }
 
 initConfig();
+routeFromHash();
