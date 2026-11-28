@@ -9,7 +9,9 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "app"
-STATIC_DIR = APP_DIR / "static"
+FRONTEND_DIR = ROOT / "frontend"
+PUBLIC_DIR = FRONTEND_DIR / "public"
+STATIC_DIR = PUBLIC_DIR / "static"
 STORAGE_DIR = ROOT / "storage"
 UPLOADS_DIR = STORAGE_DIR / "uploads"
 EXPORTS_DIR = STORAGE_DIR / "exports"

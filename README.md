@@ -22,6 +22,11 @@ A local-first web application for generating, aligning, syntactically segmenting
   - SQLite-backed Recent Projects (`New`, `Open/Edit`, `Rename`, `Delete`, auto-save, crash recovery via `reconcile_projects()`).
   - Interactive HTML/CSS/JS editor with waveform + subtitle cue canvas (`zoom`, `seek`), word-chip inspection/edit/delete/play/move (`← Cue` / `Cue →`), split cue at playhead, merge cues, undo/redo, Find & Replace, candidate/script switching without re-running ASR, and **SRT / VTT / ASS / JSON** export.
 
+## Architecture: Local GPU Engine + Static Frontend (`frontend/public/`)
+- **Single-source frontend**: Static HTML/CSS/JS lives solely in `frontend/public/` (`index.html`, `static/style.css`, `static/app.js`).
+- **Local Windows mode**: FastAPI serves `frontend/public/` directly at `http://127.0.0.1:8000` (`run_windows.bat`).
+- **Hosted Vercel mode (`https://subtitle-studio-sepia.vercel.app`)**: Vercel deploys ONLY the static `frontend/public/` bundle (`Root Directory: frontend`, `Framework Preset: Other`, `Output Directory: public`, blank Build/Install commands, zero Python functions). Click **Connect to this computer** in the top bar to connect directly to your local `http://127.0.0.1:8000` FastAPI GPU backend via Chrome Local Network Access without ever uploading media files to Vercel.
+
 ## Requirements & Local Models
 - Windows 10/11 64-bit, Python 3.11+ (tested on Python 3.13.5), NVIDIA GPU + CUDA 12 libraries + FFmpeg/FFprobe on `PATH`.
 - Local model artifacts are stored under `storage/models/` (`indicconformer-mr-onnx`, `indicconformer-hi-onnx`, `pcs_47lang`, `anchor-hinglish-apex-ct2`, `stanza/{mr,hi,en}`, `torch/hub/checkpoints`).
@@ -29,7 +34,7 @@ A local-first web application for generating, aligning, syntactically segmenting
 ## Running on Windows
 1. Confirm `ffmpeg -version` and `nvidia-smi` work.
 2. Run `run_windows.bat` (or activate `.venv` and run `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000`).
-3. Open `http://127.0.0.1:8000`.
+3. Open `http://127.0.0.1:8000` (or open your Vercel frontend URL and click **Connect to this computer**).
 
 ## Tests & Benchmarks
 - Run unit and API tests:

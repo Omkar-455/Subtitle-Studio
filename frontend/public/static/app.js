@@ -1,4 +1,206 @@
 const $ = (id) => document.getElementById(id);
+
+// Centralized API Client: routes same-origin locally or explicitly to http://127.0.0.1:8000 when hosted on Vercel.
+const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const LOCAL_BACKEND_ORIGIN = 'http://127.0.0.1:8000';
+const CLIENT_HEADER_NAME = 'X-Subtitle-Studio-Client';
+const CLIENT_HEADER_VALUE = 'subtitle-studio-web';
+
+const apiClient = {
+  isHostedOrigin: !LOCAL_HOSTNAMES.has(window.location.hostname),
+  baseUrl: !LOCAL_HOSTNAMES.has(window.location.hostname) ? LOCAL_BACKEND_ORIGIN : '',
+  connected: !LOCAL_HOSTNAMES.has(window.location.hostname),
+
+  url(path) {
+    const raw = String(path || '');
+    if (/^https?:\/\//i.test(raw)) {
+      if (this.isHostedOrigin && !raw.startsWith(this.baseUrl)) {
+        throw new Error(`Blocked remote media/API target: ${raw}`);
+      }
+      return raw;
+    }
+    const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
+    return `${this.baseUrl}${cleanPath}`;
+  },
+
+  async checkLocalNetworkPermission() {
+    if (!this.isHostedOrigin || !navigator.permissions || !navigator.permissions.query) return 'unknown';
+    try {
+      const status = await navigator.permissions.query({ name: 'local-network-access' });
+      return status.state || 'unknown';
+    } catch (_) {
+      return 'unknown';
+    }
+  },
+
+  async _rawFetch(path, options = {}) {
+    const targetUrl = this.url(path);
+    const headers = new Headers(options.headers || {});
+    if (!headers.has(CLIENT_HEADER_NAME)) {
+      headers.set(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
+    }
+    const init = {
+      ...options,
+      headers,
+      mode: this.isHostedOrigin ? 'cors' : (options.mode || 'same-origin'),
+      credentials: 'omit',
+    };
+    if (this.isHostedOrigin) {
+      init.targetAddressSpace = 'loopback';
+    }
+    try {
+      return await fetch(targetUrl, init);
+    } catch (err) {
+      // Retry without Chrome-specific targetAddressSpace if another browser throws TypeError on unknown RequestInit property
+      if (init.targetAddressSpace && err instanceof TypeError && /targetAddressSpace/i.test(String(err.message || ''))) {
+        const fallbackInit = { ...init };
+        delete fallbackInit.targetAddressSpace;
+        return await fetch(targetUrl, fallbackInit);
+      }
+      throw err;
+    }
+  },
+
+  async requestJson(path, options = {}, { allowDisconnected = false } = {}) {
+    if (this.isHostedOrigin && !this.connected && !allowDisconnected) {
+      throw new Error('Not connected to local backend. Click "Connect to this computer" to connect to http://127.0.0.1:8000.');
+    }
+    let res;
+    try {
+      res = await this._rawFetch(path, options);
+    } catch (err) {
+      if (this.isHostedOrigin) {
+        const permState = await this.checkLocalNetworkPermission();
+        this.setConnectionState('disconnected', 'Disconnected');
+        if (permState === 'denied') {
+          throw new Error(
+            'Chrome blocked Local Network Access to http://127.0.0.1:8000. Open site settings in Chrome address bar, allow Local network access, and click Connect again.'
+          );
+        }
+        throw new Error(
+          'Cannot reach your local Windows backend at http://127.0.0.1:8000. Start Subtitle Studio locally (run_windows.bat) and allow Chrome Local Network Access if prompted.'
+        );
+      }
+      throw new Error(`Network request failed: ${err.message || err}`);
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = typeof data.detail === 'string' ? data.detail : `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  },
+
+  getJson(path, opts = {}) {
+    return this.requestJson(path, { method: 'GET' }, opts);
+  },
+
+  postJson(path, body, opts = {}) {
+    return this.requestJson(
+      path,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      opts
+    );
+  },
+
+  patchJson(path, body, opts = {}) {
+    return this.requestJson(
+      path,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+      opts
+    );
+  },
+
+  deleteJson(path, opts = {}) {
+    return this.requestJson(path, { method: 'DELETE' }, opts);
+  },
+
+  postForm(path, formData, opts = {}) {
+    return this.requestJson(path, { method: 'POST', body: formData }, opts);
+  },
+
+  async downloadFile(downloadPath, filename) {
+    if (this.isHostedOrigin && !this.connected) {
+      throw new Error('Not connected to local backend (http://127.0.0.1:8000).');
+    }
+    const res = await this._rawFetch(downloadPath, { method: 'GET' });
+    if (!res.ok) throw new Error(`Export download failed (${res.status})`);
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = filename || 'subtitles';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+    }
+  },
+
+  sendKeepaliveSave(projectId, payload) {
+    const savePath = `/api/projects/${encodeURIComponent(projectId)}/save`;
+    const targetUrl = this.url(savePath);
+    if (!this.isHostedOrigin && navigator.sendBeacon) {
+      const ok = navigator.sendBeacon(targetUrl, new Blob([payload], { type: 'application/json' }));
+      if (ok) return;
+    }
+    if (this.isHostedOrigin && !this.connected) return;
+    this._rawFetch(savePath, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive: true,
+    }).catch(() => {});
+  },
+
+  setConnectionState(state, label) {
+    const pill = $('connectionPill');
+    const dot = $('connectionDot');
+    const sideDot = $('sideDot');
+    const sideText = $('sideNoteText');
+    const banner = $('localConnectBanner');
+    const topBtn = $('connectLocalBtn');
+
+    this.connected = state === 'connected';
+    pill.classList.toggle('disconnected', state === 'disconnected');
+    dot.classList.remove('disconnected', 'connecting');
+    sideDot.classList.remove('disconnected', 'connecting');
+
+    if (state === 'disconnected') {
+      dot.classList.add('disconnected');
+      sideDot.classList.add('disconnected');
+    } else if (state === 'connecting') {
+      dot.classList.add('connecting');
+      sideDot.classList.add('connecting');
+    }
+
+    if (label) $('gpuStatusPill').textContent = label;
+    if (this.isHostedOrigin) {
+      topBtn.classList.remove('hidden');
+      topBtn.textContent = this.connected ? 'Reconnect local PC' : 'Connect to this computer';
+      topBtn.disabled = state === 'connecting';
+      if ($('bannerConnectBtn')) $('bannerConnectBtn').disabled = state === 'connecting';
+      banner.classList.toggle('hidden', this.connected);
+      sideText.textContent = this.connected
+        ? 'Connected to http://127.0.0.1:8000'
+        : 'Hosted UI · waiting for local PC';
+    } else {
+      topBtn.classList.add('hidden');
+      banner.classList.add('hidden');
+      sideText.textContent = 'Processing stays on this device';
+    }
+    updateGenerateButtonState();
+  },
+};
+
+function updateGenerateButtonState() {
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = !selectedFile || (apiClient.isHostedOrigin && !apiClient.connected);
+  }
+}
+
 let selectedFile = null;
 let currentJob = null;
 let currentProjectId = null;
@@ -34,38 +236,72 @@ const ENGINE_NOTES = {
   hinglish_ct2: 'Legacy Whisper-Hindi2Hinglish-Swift (CT2 Whisper-base) retained for baseline comparison.',
 };
 
-async function initConfig() {
+async function connectToLocalBackend({ userInitiated = false } = {}) {
+  $('errorBox').classList.add('hidden');
+  apiClient.setConnectionState('connecting', 'Connecting to 127.0.0.1:8000…');
   try {
-    const res = await fetch('/api/config');
-    if (res.ok) {
-      const data = await res.json();
-      const s = data.settings || {};
-      if (s.engine && $('engine').querySelector(`option[value="${s.engine}"]`)) $('engine').value = s.engine;
-      if (s.script_mode && $('scriptMode').querySelector(`option[value="${s.script_mode}"]`)) $('scriptMode').value = s.script_mode;
-      if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) $('audioEnhancement').value = s.audio_enhancement;
-      if (s.max_words_per_line) $('maxWords').value = String(s.max_words_per_line);
-      if (s.compute_type) $('computeType').value = s.compute_type;
-      if (s.beam_size) $('beamSize').value = String(s.beam_size);
-      if (typeof s.vad_filter === 'boolean') $('vadFilter').checked = s.vad_filter;
-      if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
-      if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
-      updateEngineNotice();
-    }
-    const hRes = await fetch('/api/health');
-    if (hRes.ok) {
-      const h = await hRes.json();
-      const gpu = h.gpu || {};
-      if (gpu.available) {
-        const freeMb = gpu.memory_free_mb ?? gpu.memory_total_mb;
-        const ortCuda = Array.isArray(h.ort_providers) && h.ort_providers.includes('CUDAExecutionProvider');
-        $('gpuStatusPill').textContent = `${gpu.name} · ${freeMb}MB free${ortCuda ? ' · ORT+CT2 CUDA' : ''}`;
-        $('deviceBadge').textContent = ortCuda ? 'CUDA (CT2+ORT)' : 'CUDA (CT2)';
-      } else {
-        $('gpuStatusPill').textContent = `${(h.device || 'cpu').toUpperCase()} mode`;
-        $('deviceBadge').textContent = 'CPU MODE';
+    if (userInitiated && apiClient.isHostedOrigin) {
+      const permState = await apiClient.checkLocalNetworkPermission();
+      if (permState === 'denied') {
+        throw new Error(
+          'Local Network Access is denied in Chrome. Open Chrome site permissions for this URL, allow Local network access, and try again.'
+        );
       }
     }
-  } catch (_) {}
+
+    const h = await apiClient.getJson('/api/health', { allowDisconnected: true });
+    if (!h || h.status !== 'ok') {
+      throw new Error('Unexpected response from local backend health endpoint.');
+    }
+
+    const gpu = h.gpu || {};
+    let statusLabel;
+    if (gpu.available) {
+      const freeMb = gpu.memory_free_mb ?? gpu.memory_total_mb;
+      const ortCuda = Array.isArray(h.ort_providers) && h.ort_providers.includes('CUDAExecutionProvider');
+      statusLabel = `${gpu.name} · ${freeMb}MB free${ortCuda ? ' · ORT+CT2 CUDA' : ''}`;
+      $('deviceBadge').textContent = ortCuda ? 'CUDA (CT2+ORT)' : 'CUDA (CT2)';
+    } else {
+      statusLabel = `${(h.device || 'cpu').toUpperCase()} mode`;
+      $('deviceBadge').textContent = 'CPU MODE';
+    }
+    apiClient.setConnectionState('connected', `Connected · ${statusLabel}`);
+
+    const data = await apiClient.getJson('/api/config');
+    const s = data.settings || {};
+    if (s.engine && $('engine').querySelector(`option[value="${s.engine}"]`)) $('engine').value = s.engine;
+    if (s.script_mode && $('scriptMode').querySelector(`option[value="${s.script_mode}"]`)) $('scriptMode').value = s.script_mode;
+    if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) $('audioEnhancement').value = s.audio_enhancement;
+    if (s.max_words_per_line) $('maxWords').value = String(s.max_words_per_line);
+    if (s.compute_type) $('computeType').value = s.compute_type;
+    if (s.beam_size) $('beamSize').value = String(s.beam_size);
+    if (typeof s.vad_filter === 'boolean') $('vadFilter').checked = s.vad_filter;
+    if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
+    if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
+    updateEngineNotice();
+
+    if (window.location.hash && window.location.hash.startsWith('#project=') && !currentProjectId) {
+      await routeFromHash();
+    } else if (!$('projectsView').classList.contains('hidden')) {
+      await loadProjects($('projectSearch').value);
+    }
+  } catch (err) {
+    apiClient.setConnectionState('disconnected', 'Disconnected');
+    if ($('localConnectMessage') && apiClient.isHostedOrigin) {
+      $('localConnectMessage').textContent = err.message;
+    }
+    if (userInitiated || !apiClient.isHostedOrigin) {
+      showError(err.message, false);
+    }
+  }
+}
+
+async function initConfig() {
+  if (apiClient.isHostedOrigin) {
+    apiClient.setConnectionState('disconnected', 'Disconnected · Local PC needed');
+    return;
+  }
+  await connectToLocalBackend({ userInitiated: false });
 }
 
 function cloneSegments(list) {
@@ -136,13 +372,7 @@ async function performProjectSave() {
   isSaving = true;
   setSaveState('saving', 'Saving...');
   try {
-    const res = await fetch(`/api/projects/${targetId}/save`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildSavePayload()),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || 'Save failed');
+    const data = await apiClient.postJson(`/api/projects/${encodeURIComponent(targetId)}/save`, buildSavePayload());
 
     if (currentProjectId === targetId) {
       $('compareFinalText').textContent = data.final_transcript_text || segments.map(s => s.text).join(' ').trim();
@@ -183,15 +413,7 @@ function beaconSaveOnExit() {
     saveDebounceTimer = null;
   }
   if (!hasUnsavedChanges) return;
-  const url = `/api/projects/${currentProjectId}/save`;
-  const payload = JSON.stringify(buildSavePayload());
-  try {
-    if (navigator.sendBeacon) {
-      const ok = navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' }));
-      if (ok) return;
-    }
-    fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true });
-  } catch (_) {}
+  apiClient.sendKeepaliveSave(currentProjectId, JSON.stringify(buildSavePayload()));
 }
 
 window.addEventListener('pagehide', beaconSaveOnExit);
@@ -261,6 +483,10 @@ async function navigateTo(mode, updateHash = true) {
 
 async function routeFromHash() {
   const h = window.location.hash || '';
+  if (apiClient.isHostedOrigin && !apiClient.connected) {
+    setActiveNav(h === '#projects' ? 'projects' : 'new');
+    return;
+  }
   if (h.startsWith('#project=')) {
     const pid = decodeURIComponent(h.slice('#project='.length));
     if (pid) {
@@ -306,11 +532,14 @@ function formatDuration(sec) {
 }
 
 async function loadProjects(query = '') {
+  if (apiClient.isHostedOrigin && !apiClient.connected) {
+    allProjectsCache = [];
+    renderProjectsTable([], query.trim(), [{ folder: 'Connection', issue: 'Click "Connect to this computer" to load projects from http://127.0.0.1:8000' }]);
+    return;
+  }
   try {
     const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
-    const res = await fetch(`/api/projects${qs}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Could not load projects');
+    const data = await apiClient.getJson(`/api/projects${qs}`);
     allProjectsCache = data.projects || [];
     renderProjectsTable(allProjectsCache, query.trim(), data.warnings || []);
   } catch (err) {
@@ -426,13 +655,10 @@ async function loadWaveform(projectId) {
   waveformPeaks = [];
   if (!projectId) return;
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/waveform?buckets=260`);
-    if (res.ok) {
-      const data = await res.json();
-      waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
-      if (data.duration) currentDurationSec = Number(data.duration);
-      drawTimeline();
-    }
+    const data = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}/waveform?buckets=260`);
+    waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
+    if (data.duration) currentDurationSec = Number(data.duration);
+    drawTimeline();
   } catch (_) {}
 }
 
@@ -440,9 +666,7 @@ async function openProject(projectId, touch = true, updateHash = true) {
   await flushPendingSave();
   $('errorBox').classList.add('hidden');
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}?touch=${touch ? 'true' : 'false'}`);
-    const proj = await res.json();
-    if (!res.ok) throw new Error(proj.detail || 'Could not open project');
+    const proj = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}?touch=${touch ? 'true' : 'false'}`);
 
     currentProjectId = proj.id;
     currentProjectName = proj.name;
@@ -561,13 +785,7 @@ $('renameConfirmBtn').addEventListener('click', async () => {
   const newName = $('renameInput').value.trim();
   if (!pendingRenameId || !newName) return;
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(pendingRenameId)}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newName }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Rename failed');
+    const data = await apiClient.patchJson(`/api/projects/${encodeURIComponent(pendingRenameId)}`, { name: newName });
     if (currentProjectId === pendingRenameId) {
       currentProjectName = data.name;
       $('editorProjectTitle').textContent = data.name;
@@ -605,14 +823,7 @@ $('deleteConfirmBtn').addEventListener('click', async () => {
   }
 
   try {
-    const res = await fetch(`/api/projects/${encodeURIComponent(targetId)}`, { method: 'DELETE' });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const extra = data.remaining_files && data.remaining_files.length
-        ? ` Remaining files: ${data.remaining_files.join(', ')}`
-        : '';
-      throw new Error((data.detail || 'Delete failed') + extra);
-    }
+    await apiClient.deleteJson(`/api/projects/${encodeURIComponent(targetId)}`);
     if (currentProjectId === targetId) {
       currentProjectId = null;
       currentProjectName = '';
@@ -654,7 +865,7 @@ function setFile(file) {
   if (!$('projectName').value.trim()) {
     $('projectName').value = file.name.replace(/\.[^/.]+$/, '');
   }
-  $('generateBtn').disabled = false;
+  updateGenerateButtonState();
   $('errorBox').classList.add('hidden');
 }
 
@@ -665,6 +876,10 @@ dz.addEventListener('drop', e => setFile(e.dataTransfer.files[0]));
 
 $('generateBtn').addEventListener('click', async () => {
   if (!selectedFile) return;
+  if (apiClient.isHostedOrigin && !apiClient.connected) {
+    showError('Connect to your local Windows computer (http://127.0.0.1:8000) before transcribing media.', false);
+    return;
+  }
   await flushPendingSave();
   $('generateBtn').disabled = true;
   $('errorBox').classList.add('hidden');
@@ -688,9 +903,7 @@ $('generateBtn').addEventListener('click', async () => {
   form.append('enable_forced_alignment', $('enableForcedAlignment').checked ? 'true' : 'false');
 
   try {
-    const response = await fetch('/api/transcribe', { method: 'POST', body: form });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || 'Upload failed');
+    const data = await apiClient.postForm('/api/transcribe', form);
     currentJob = data.job_id;
     currentProjectId = data.project_id || null;
     currentProjectName = data.project_name || $('projectName').value.trim();
@@ -700,7 +913,7 @@ $('generateBtn').addEventListener('click', async () => {
     checkJob();
   } catch (err) {
     showError(err.message, true);
-    $('generateBtn').disabled = false;
+    updateGenerateButtonState();
   }
 });
 
@@ -714,12 +927,11 @@ function setProgress(value, title, message) {
 async function checkJob() {
   if (!currentJob) return;
   try {
-    const response = await fetch(`/api/jobs/${currentJob}`);
-    const job = await response.json();
+    const job = await apiClient.getJson(`/api/jobs/${encodeURIComponent(currentJob)}`);
     setProgress(job.progress || 0, job.status === 'completed' ? 'Transcription complete' : 'Transcribing', job.message || 'Processing…');
     if (job.status === 'completed') {
       clearInterval(pollHandle);
-      $('generateBtn').disabled = false;
+      updateGenerateButtonState();
       if (job.project_id) {
         await openProject(job.project_id, false, true);
       } else {
@@ -735,12 +947,12 @@ async function checkJob() {
     } else if (job.status === 'error') {
       clearInterval(pollHandle);
       showError(job.message, true);
-      $('generateBtn').disabled = false;
+      updateGenerateButtonState();
     }
   } catch (err) {
     clearInterval(pollHandle);
     showError(err.message, true);
-    $('generateBtn').disabled = false;
+    updateGenerateButtonState();
   }
 }
 
@@ -805,8 +1017,13 @@ function setupMediaPlayer(mediaInfo) {
   const aud = $('audioPlayer');
   vid.classList.add('hidden');
   aud.classList.add('hidden');
-  const mediaUrl = mediaInfo.mediaUrl || `/api/media/${mediaInfo.id}`;
+  const mediaUrl = apiClient.url(mediaInfo.mediaUrl || `/api/media/${mediaInfo.id}`);
   const activePlayer = mediaInfo.is_video ? vid : aud;
+  if (apiClient.isHostedOrigin) {
+    activePlayer.crossOrigin = 'anonymous';
+  } else {
+    activePlayer.removeAttribute('crossorigin');
+  }
   activePlayer.src = mediaUrl;
   activePlayer.classList.remove('hidden');
   wrap.classList.remove('hidden');
@@ -1458,19 +1675,13 @@ $('resegmentBtn').addEventListener('click', async () => {
   try {
     const endpoint = currentProjectId
       ? `/api/projects/${encodeURIComponent(currentProjectId)}/resegment`
-      : `/api/jobs/${currentJob}/resegment`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        source_candidate: $('liveCandidate').value,
-        max_words_per_line: Number($('liveMaxWords').value),
-        script_mode: $('liveScriptMode').value,
-        enable_punctuation: $('enablePunctuation').checked,
-      }),
+      : `/api/jobs/${encodeURIComponent(currentJob)}/resegment`;
+    const data = await apiClient.postJson(endpoint, {
+      source_candidate: $('liveCandidate').value,
+      max_words_per_line: Number($('liveMaxWords').value),
+      script_mode: $('liveScriptMode').value,
+      enable_punctuation: $('enablePunctuation').checked,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || 'Apply failed');
     pushUndoSnapshot();
     segments = data.segments || [];
     ensureCueWords();
@@ -1496,20 +1707,9 @@ $('exportBtn').addEventListener('click', async () => {
   try {
     const endpoint = currentProjectId
       ? `/api/projects/${encodeURIComponent(currentProjectId)}/export`
-      : `/api/jobs/${currentJob}/export`;
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ segments, format }),
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || 'Export failed');
-    const a = document.createElement('a');
-    a.href = data.download_url;
-    a.download = `${currentProjectName || 'subtitles'}.${format}`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+      : `/api/jobs/${encodeURIComponent(currentJob)}/export`;
+    const data = await apiClient.postJson(endpoint, { segments, format });
+    await apiClient.downloadFile(data.download_url, `${currentProjectName || 'subtitles'}.${format}`);
   } catch (err) {
     showError(err.message, false);
   }
@@ -1520,6 +1720,10 @@ function showError(message, showProgress = false) {
   $('errorBox').classList.remove('hidden');
   if (showProgress) $('progressPanel').classList.remove('hidden');
 }
+
+[$('connectLocalBtn'), $('bannerConnectBtn')].forEach((btn) => {
+  if (btn) btn.addEventListener('click', () => connectToLocalBackend({ userInitiated: true }));
+});
 
 initConfig();
 routeFromHash();

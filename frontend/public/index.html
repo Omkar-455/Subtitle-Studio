@@ -13,7 +13,7 @@
       <a id="navProjects" href="#projects">◫ Recent Projects</a>
       <a id="navEditor" href="#editorPanel">▤ Editor</a>
     </nav>
-    <div class="side-note"><span class="dot"></span> Processing stays on this device</div>
+    <div class="side-note"><span class="dot" id="sideDot"></span> <span id="sideNoteText">Processing stays on this device</span></div>
   </aside>
   <main id="workspace" class="main">
     <header class="topbar">
@@ -22,8 +22,19 @@
         <h1 id="topTitle">Generate subtitles</h1>
         <p class="subhead" id="topSubhead">Accuracy-first Marathi, Hindi, English, and Hinglish subtitles with acoustic alignment &amp; syntactic phrasing.</p>
       </div>
-      <div class="local-pill"><span class="dot"></span> <span id="gpuStatusPill">Local GPU</span></div>
+      <div class="topbar-actions">
+        <button id="connectLocalBtn" type="button" class="secondary small hidden">Connect to this computer</button>
+        <div class="local-pill" id="connectionPill"><span class="dot" id="connectionDot"></span> <span id="gpuStatusPill">Checking…</span></div>
+      </div>
     </header>
+
+    <div id="localConnectBanner" class="connect-banner hidden">
+      <div>
+        <strong>Connect to local GPU engine (<span id="connectTargetOrigin">http://127.0.0.1:8000</span>)</strong>
+        <p id="localConnectMessage">Run Subtitle Studio locally on Windows (<code>run_windows.bat</code>), then click <b>Connect to this computer</b>. Media files stay on your PC and are never uploaded to Vercel.</p>
+      </div>
+      <button id="bannerConnectBtn" type="button" class="secondary small">Connect to this computer</button>
+    </div>
 
     <section id="projectsView" class="panel projects-panel hidden">
       <div class="panel-heading">

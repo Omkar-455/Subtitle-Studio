@@ -387,3 +387,64 @@ def test_api_health_config_no_terminology_and_resegment(tmp_path: Path, monkeypa
     roman_text = r_roman.json()["script_text"]
     assert not contains_devanagari(roman_text)
     assert roman_text == "Tumcha basic skincare aahe"
+
+
+def test_frontend_static_root_cors_and_security():
+    # Single source of truth under frontend/public with zero Python/model artifacts
+    frontend_root = app_config.FRONTEND_DIR
+    public_dir = app_config.PUBLIC_DIR
+    static_dir = app_config.STATIC_DIR
+    assert public_dir == app_config.ROOT / "frontend" / "public"
+    assert static_dir == public_dir / "static"
+    assert (public_dir / "index.html").is_file()
+    assert (static_dir / "style.css").is_file()
+    assert (static_dir / "app.js").is_file()
+    assert not (app_config.APP_DIR / "static").exists()
+
+    frontend_files = [p for p in frontend_root.rglob("*") if p.is_file()]
+    assert {p.suffix.lower() for p in frontend_files}.issubset({".html", ".css", ".js"})
+    assert not any(p.name in ("requirements.txt", "pyproject.toml", "main.py") for p in frontend_files)
+
+    client = TestClient(app_main.app)
+
+    # Local static routes must return 200 OK
+    assert client.get("/").status_code == 200
+    assert client.get("/static/style.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+
+    # Strict CORS + Chrome Private Network Access preflight for exact Vercel production origin only
+    pre = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://subtitle-studio-sepia.vercel.app",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-subtitle-studio-client",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert pre.status_code == 200
+    assert pre.headers.get("access-control-allow-origin") == "https://subtitle-studio-sepia.vercel.app"
+    assert pre.headers.get("access-control-allow-origin") != "*"
+    assert pre.headers.get("access-control-allow-private-network") == "true"
+
+    # Untrusted Origin and untrusted Host (DNS rebinding) must be blocked
+    bad_origin = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert bad_origin.status_code == 403
+    bad_host = client.get("/api/health", headers={"Host": "evil.example:8000"})
+    assert bad_host.status_code == 403
+
+    # State-changing request from Vercel origin requires explicit Subtitle Studio client header
+    no_hdr = client.post(
+        "/api/projects/fakeid/export",
+        headers={"Origin": "https://subtitle-studio-sepia.vercel.app"},
+        json={"segments": [], "format": "srt"},
+    )
+    assert no_hdr.status_code == 403
+
+    ok_hdr = client.get(
+        "/api/health",
+        headers={"Origin": "https://subtitle-studio-sepia.vercel.app"},
+    )
+    assert ok_hdr.status_code == 200
+    assert ok_hdr.headers.get("access-control-allow-origin") == "https://subtitle-studio-sepia.vercel.app"
+    assert ok_hdr.headers.get("access-control-allow-private-network") == "true"

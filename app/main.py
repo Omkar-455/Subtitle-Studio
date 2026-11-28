@@ -66,7 +66,8 @@ import ctranslate2
 import numpy as np
 import onnxruntime as ort
 import soundfile as sf
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -74,6 +75,7 @@ from pydantic import BaseModel, Field
 from app.config import (
     ALLOWED_EXTENSIONS,
     EXPORTS_DIR,
+    PUBLIC_DIR,
     STATIC_DIR,
     STORAGE_DIR,
     SUPPORTED_LANGUAGES,
@@ -115,7 +117,62 @@ JOBS_DIR = STORAGE_DIR / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 reconcile_projects()
 
+VERCEL_PRODUCTION_ORIGIN = "https://subtitle-studio-sepia.vercel.app"
+ALLOWED_CORS_ORIGINS = [
+    VERCEL_PRODUCTION_ORIGIN,
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
 app = FastAPI(title="Subtitle Studio", version="0.4.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Subtitle-Studio-Client", "Accept", "Range"],
+    expose_headers=["Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"],
+    max_age=600,
+)
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if raw.startswith("["):
+        end_idx = raw.find("]")
+        return raw[: end_idx + 1] if end_idx != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+@app.middleware("http")
+async def local_security_and_pna_middleware(request: Request, call_next: Any) -> Any:
+    hostname = _extract_hostname(request.headers.get("host", ""))
+    if hostname and hostname not in ALLOWED_LOCAL_HOSTS:
+        return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted host: {hostname}"})
+
+    origin = request.headers.get("origin")
+    if origin and origin not in ALLOWED_CORS_ORIGINS:
+        return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted origin: {origin}"})
+
+    if request.method in _STATE_CHANGING_METHODS and origin == VERCEL_PRODUCTION_ORIGIN:
+        if request.headers.get("x-subtitle-studio-client") != "subtitle-studio-web":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Missing required Subtitle Studio client verification header."},
+            )
+
+    response = await call_next(request)
+    if (
+        origin in ALLOWED_CORS_ORIGINS
+        or request.headers.get("access-control-request-private-network", "").lower() == "true"
+    ):
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # Single-worker GPU executor prevents concurrent model runs from colliding on 4GB VRAM.
@@ -630,7 +687,7 @@ def _run_transcription_job(
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(PUBLIC_DIR / "index.html")
 
 
 @app.get("/api/health")
@@ -639,6 +696,8 @@ def health() -> dict[str, Any]:
     reg_status = REGISTRY.status()
     return {
         "status": "ok",
+        "backend_origin": "http://127.0.0.1:8000",
+        "allowed_origins": ALLOWED_CORS_ORIGINS,
         "model_loaded": len(reg_status["loaded_models"]) > 0,
         "device": settings.device,
         "compute_type": settings.compute_type,

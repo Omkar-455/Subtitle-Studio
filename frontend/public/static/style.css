@@ -12,12 +12,20 @@ body { margin: 0; }
 .sidebar nav a.active { background: #24252b; color: #fff; }
 .side-note { margin-top: auto; padding: 12px 9px; color: #898b95; font-size: 11px; border-top: 1px solid #292a30; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #70c79a; margin-right: 7px; }
+.dot.disconnected { background: #e06b6b; }
+.dot.connecting { background: #e7cf93; }
 .main { max-width: 1260px; width: 100%; padding: 36px 42px 24px; margin: 0 auto; }
-.topbar { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 24px; }
+.topbar { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 24px; gap: 14px; }
+.topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .eyebrow { font-size: 10px; letter-spacing: 1.6px; color: #82848d; margin: 0 0 10px; }
 .topbar h1 { font-size: 30px; letter-spacing: -1.1px; margin: 0; font-weight: 650; }
 .subhead, .panel-heading p { font-size: 13px; color: #92949d; margin: 8px 0 0; }
-.local-pill { border: 1px solid #303239; color: #b7b8bf; border-radius: 30px; padding: 8px 12px; font-size: 11px; }
+.local-pill { border: 1px solid #303239; color: #b7b8bf; border-radius: 30px; padding: 8px 12px; font-size: 11px; white-space: nowrap; }
+.local-pill.disconnected { border-color: #6b3b3b; color: #f0bcbc; }
+.connect-banner { display: flex; justify-content: space-between; align-items: center; gap: 14px; margin-bottom: 17px; padding: 12px 16px; border: 1px solid #414452; background: #171920; border-radius: 10px; font-size: 12px; }
+.connect-banner strong { display: block; font-size: 12px; color: #ececef; }
+.connect-banner p { margin: 4px 0 0; font-size: 11px; color: #a7a8b0; line-height: 1.5; }
+.connect-banner code { background: #22242d; padding: 1px 5px; border-radius: 4px; color: #d8d9df; }
 .setup-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 17px; }
 .panel { background: #17181d; border: 1px solid #2b2c33; border-radius: 13px; padding: 22px; }
 .panel-heading { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; gap: 12px; }

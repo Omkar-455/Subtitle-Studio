@@ -17,6 +17,7 @@ storage/*.db
 storage/*.db-wal
 storage/*.db-shm
 storage/settings.json
+.vercel/
 
 # OS / IDE / temp
 .DS_Store
