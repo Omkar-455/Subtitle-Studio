@@ -244,26 +244,43 @@ def devanagari_word_to_roman(word: str, *, language: str | None = None) -> str:
 
 
 def resolve_script_mode(script_mode: str | None, language: str | None = None) -> str:
-    """Resolve explicit 6-mode script selector plus backwards-compatible legacy aliases."""
+    """Resolve explicit script and mixed-script selectors plus legacy aliases."""
     mode = (script_mode or "").lower().strip()
     lang = (language or "").lower().strip()
     if mode in (
         "marathi_native",
         "marathi_roman",
+        "marathi_english",
+        "marathi_roman_mixed",
         "hindi_native",
         "hindi_roman",
+        "hindi_english",
         "english",
         "hinglish",
     ):
         return mode
+    if mode in ("preserve_mixed", "mixed"):
+        if lang in ("mr", "marathi", "marathi_english"):
+            return "marathi_english"
+        if lang in ("hi", "hindi", "hindi_english"):
+            return "hindi_english"
+        if lang in ("en", "english"):
+            return "english"
+        if lang == "hinglish":
+            return "hinglish"
+        return "marathi_english"
     if mode in ("roman", "roman_hinglish"):
-        return "marathi_roman" if lang in ("mr", "marathi") else "hinglish"
+        return "marathi_roman" if lang in ("mr", "marathi", "marathi_english") else "hinglish"
     if mode == "native":
-        if lang in ("hi", "hindi"):
+        if lang in ("hi", "hindi", "hindi_english"):
             return "hindi_native"
         if lang in ("en", "english"):
             return "english"
         return "marathi_native"
+    if lang == "marathi_english":
+        return "marathi_english"
+    if lang == "hindi_english":
+        return "hindi_english"
     if lang in ("hi", "hindi"):
         return "hindi_native"
     if lang in ("en", "english"):
@@ -282,12 +299,17 @@ def apply_script_and_correction(
 ) -> list[WordTiming]:
     """Convert recognized words into the requested script mode without altering timestamps.
 
-    Never performs dictionary word replacement, translation, or ASR re-decoding.
+    Preserves spoken English words across mixed-script modes; never performs dictionary
+    word replacement, translation, or ASR re-decoding.
     """
     _ = use_correction  # Retained in signature only if callers pass keyword; no word replacement occurs.
     resolved = resolve_script_mode(script_mode, language)
-    romanize = resolved in ("marathi_roman", "hindi_roman", "hinglish")
-    translit_lang = "mr" if resolved == "marathi_roman" else ("hi" if resolved in ("hindi_roman", "hinglish") else language)
+    romanize = resolved in ("marathi_roman", "marathi_roman_mixed", "hindi_roman", "hinglish")
+    translit_lang = (
+        "mr"
+        if resolved in ("marathi_roman", "marathi_roman_mixed")
+        else ("hi" if resolved in ("hindi_roman", "hinglish") else language)
+    )
 
     processed: list[WordTiming] = []
     sentence_start = True

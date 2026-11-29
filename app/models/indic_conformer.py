@@ -20,8 +20,10 @@ from app.services.audio import deduplicate_overlap_words, split_wav_into_chunks,
 INDIC_CONFORMER_REPOS: dict[str, str] = {
     "marathi": "OpenVoiceOS/ai4bharat-indicconformer-mr-onnx",
     "mr": "OpenVoiceOS/ai4bharat-indicconformer-mr-onnx",
+    "marathi_english": "OpenVoiceOS/ai4bharat-indicconformer-mr-onnx",
     "hindi": "OpenVoiceOS/ai4bharat-indicconformer-hi-onnx",
     "hi": "OpenVoiceOS/ai4bharat-indicconformer-hi-onnx",
+    "hindi_english": "OpenVoiceOS/ai4bharat-indicconformer-hi-onnx",
 }
 
 

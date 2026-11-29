@@ -16,37 +16,37 @@ ENGINE_CATALOG: list[dict[str, Any]] = [
     {
         "id": "auto_route",
         "name": "Recommended (Language-Routed ASR)",
-        "languages": ["auto", "marathi", "hindi", "english", "hinglish"],
-        "notes": "Routes Marathi -> AI4Bharat IndicConformer ONNX; Hindi -> Whisper Large-v3 (HI); Hinglish -> Whisper-Hindi2Hinglish-Apex (CT2); English -> Whisper Large-v3 (EN). Auto mode detects spoken language before routing without overriding explicit selections.",
+        "languages": ["auto", "marathi", "hindi", "english", "marathi_english", "hindi_english", "hinglish"],
+        "notes": "Routes Marathi -> AI4Bharat IndicConformer ONNX; Marathi+English -> IndicConformer + Whisper mixed-script evidence fusion; Hindi & Hindi+English -> Whisper Large-v3 (HI); Hinglish -> Whisper-Hindi2Hinglish-Apex (CT2); English -> Whisper Large-v3 (EN).",
     },
     {
         "id": "compare",
         "name": "Multi-Model Compare (Evidence-Based)",
-        "languages": ["auto", "marathi", "hindi", "english", "hinglish"],
+        "languages": ["auto", "marathi", "hindi", "english", "marathi_english", "hindi_english", "hinglish"],
         "notes": "Runs two independent models, preserves unaltered raw transcripts, aligns temporally, and flags disagreements without dictionary guesses.",
     },
     {
         "id": "indic_conformer",
         "name": "AI4Bharat IndicConformer (MR / HI ONNX)",
-        "languages": ["marathi", "hindi"],
+        "languages": ["marathi", "hindi", "marathi_english", "hindi_english"],
         "notes": "MIT-licensed ONNX Conformer CTC tuned on AI4Bharat Indic corpora. Primary Marathi engine; runs fp32 on CUDAExecutionProvider when CUDA is active.",
     },
     {
         "id": "whisper",
         "name": "Whisper Large-v3 (CUDA)",
-        "languages": ["auto", "marathi", "hindi", "english", "hinglish"],
+        "languages": ["auto", "marathi", "hindi", "english", "marathi_english", "hindi_english", "hinglish"],
         "notes": "CTranslate2 Whisper Large-v3 with initial_prompt=None, overlapping chunk recovery, and energy-backed VAD retry.",
     },
     {
         "id": "hinglish_apex",
         "name": "Oriserve Whisper-Hindi2Hinglish-Apex (CT2)",
-        "languages": ["hinglish", "hindi", "english"],
+        "languages": ["hinglish", "hindi", "hindi_english", "english"],
         "notes": "Whisper-Large-v3-Turbo fine-tuned on ~550-700h noisy Hinglish & Indian-accented speech; faster and more accurate than legacy Swift-CT2.",
     },
     {
         "id": "hinglish_ct2",
         "name": "Whisper-Hindi2Hinglish-Swift (CT2 Legacy)",
-        "languages": ["hinglish", "hindi", "english"],
+        "languages": ["hinglish", "hindi", "hindi_english", "english"],
         "notes": "Lightweight Whisper-base Hinglish baseline model kept for comparison.",
     },
 ]
@@ -57,9 +57,9 @@ def resolve_primary_engine_id(engine_id: str, language: str) -> str:
     if engine_id != "auto_route":
         return engine_id
     lang = (language or "auto").lower().strip()
-    if lang in ("marathi", "mr"):
+    if lang in ("marathi", "mr", "marathi_english"):
         return "indic_conformer"
-    if lang in ("hindi", "hi", "english", "en"):
+    if lang in ("hindi", "hi", "hindi_english", "english", "en"):
         return "whisper"
     if lang == "hinglish":
         return "hinglish_apex"

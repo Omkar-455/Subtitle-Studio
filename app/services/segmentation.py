@@ -212,9 +212,9 @@ def _run_stanza_annotations(words: list[WordTiming], language: str | None) -> tu
 
     has_dev = any(bool(_DEVANAGARI_RE.search(t.word.text)) for t in tokens)
     lang_norm = (language or "").lower().strip()
-    if lang_norm in ("mr", "marathi") or (has_dev and lang_norm in ("auto", "")):
+    if lang_norm in ("mr", "marathi", "marathi_english") or (has_dev and lang_norm in ("auto", "")):
         primary_code = "mr"
-    elif lang_norm in ("hi", "hindi"):
+    elif lang_norm in ("hi", "hindi", "hindi_english"):
         primary_code = "hi"
     elif lang_norm in ("en", "english") or not has_dev:
         primary_code = "en"

@@ -1,358 +1,587 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Subtitle Studio</title><link rel="stylesheet" href="/static/style.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Subtitle Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2318191b'/%3E%3Cpath d='M6 12h5M13 12h5M6 16h8' stroke='%23ffffff' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css?v=20261128b">
 </head>
 <body>
 <div class="app-shell">
-  <aside class="sidebar">
-    <div class="brand"><span class="brand-mark">S</span><div><strong>Subtitle Studio</strong><small>LOCAL WORKSPACE</small></div></div>
-    <nav>
-      <a class="active" id="navNew" href="#workspace">＋ New project</a>
-      <a id="navProjects" href="#projects">◫ Recent Projects</a>
-      <a id="navEditor" href="#editorPanel">▤ Editor</a>
-    </nav>
-    <div class="side-note"><span class="dot" id="sideDot"></span> <span id="sideNoteText">Processing stays on this device</span></div>
-  </aside>
-  <main id="workspace" class="main">
-    <header class="topbar">
-      <div>
-        <p class="eyebrow" id="topEyebrow">LOCAL TRANSCRIPTION WORKSPACE</p>
-        <h1 id="topTitle">Generate subtitles</h1>
-        <p class="subhead" id="topSubhead">Accuracy-first Marathi, Hindi, English, and Hinglish subtitles with acoustic alignment &amp; syntactic phrasing.</p>
-      </div>
-      <div class="topbar-actions">
-        <button id="connectLocalBtn" type="button" class="secondary small hidden">Connect to this computer</button>
-        <div class="local-pill" id="connectionPill"><span class="dot" id="connectionDot"></span> <span id="gpuStatusPill">Checking…</span></div>
-      </div>
-    </header>
+  <div id="sidebarBackdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
-    <div id="localConnectBanner" class="connect-banner hidden">
-      <div>
-        <strong>Connect to local GPU engine (<span id="connectTargetOrigin">http://127.0.0.1:8000</span>)</strong>
-        <p id="localConnectMessage">Run Subtitle Studio locally on Windows (<code>run_windows.bat</code>), then click <b>Connect to this computer</b>. Media files stay on your PC and are never uploaded to Vercel.</p>
+  <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+          <path d="M7 13h4M13 13h4M7 16h7"></path>
+        </svg>
       </div>
-      <button id="bannerConnectBtn" type="button" class="secondary small">Connect to this computer</button>
+      <span class="brand-name">Subtitle Studio</span>
+      <button id="drawerCloseBtn" type="button" class="icon-btn mobile-only" aria-label="Close navigation">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
     </div>
 
-    <section id="projectsView" class="panel projects-panel hidden">
-      <div class="panel-heading">
+    <nav class="nav-list">
+      <a href="#workspace" id="navNew" class="nav-item active">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>New Project</span>
+      </a>
+      <a href="#projects" id="navProjects" class="nav-item">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <span>Recent Projects</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-footer">
+      <a href="#settings" id="navSettings" class="nav-item">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.82 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.69 0-1.25.4-1.51 1z"/></svg>
+        <span>Settings</span>
+      </a>
+      <div class="conn-indicator" id="sidebarConnWrap">
+        <span class="status-dot" id="connectionDot" aria-hidden="true"></span>
+        <span id="connectionStatusText">Checking…</span>
+      </div>
+    </div>
+  </aside>
+
+  <main id="workspace" class="main">
+    <div class="mobile-bar">
+      <button id="mobileMenuBtn" type="button" class="icon-btn" aria-label="Open navigation">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <span class="mobile-brand">Subtitle Studio</span>
+      <span class="conn-pill-inline" id="mobileConnBadge">Connected</span>
+    </div>
+
+    <div id="localConnectBanner" class="connect-banner hidden" role="status">
+      <div class="connect-banner-copy">
+        <strong>Connect to your computer</strong>
+        <p id="localConnectMessage">Run Subtitle Studio on your computer (<code>http://127.0.0.1:8000</code>), then connect. Media files stay on your device.</p>
+      </div>
+      <div class="connect-banner-actions">
+        <button id="bannerConnectBtn" type="button" class="btn primary small">Connect to this computer</button>
+      </div>
+    </div>
+
+    <div id="errorBox" class="error-box hidden" role="alert"></div>
+
+    <!-- VIEW 1: NEW PROJECT -->
+    <section id="setupSection" class="view-section">
+      <header class="view-header">
         <div>
-          <h2>Recent Projects</h2>
-          <p>Open, rename, or delete saved local subtitle projects.</p>
+          <h1 id="newProjectHeading">Create subtitles</h1>
+          <p class="subtitle">Upload a video or audio file to generate accurate, synchronized subtitles.</p>
         </div>
-        <button id="projectsNewBtn" type="button" class="primary small">＋ New Project</button>
+        <div class="header-right">
+          <button id="connectLocalBtn" type="button" class="btn secondary small hidden">Connect to this computer</button>
+          <span id="connectionPill" class="conn-pill hidden"><span class="status-dot" id="headerDot"></span> <span id="headerConnText">Connected</span></span>
+        </div>
+      </header>
+
+      <div class="card create-card">
+        <div class="upload-section">
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload video or audio file">
+            <input id="fileInput" type="file" accept=".mp4,.mov,.mkv,.webm,.avi,.mp3,.wav,.m4a,.aac,.flac,.ogg,video/*,audio/*">
+            <div class="dropzone-empty" id="dropzoneEmpty">
+              <div class="upload-badge" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+              </div>
+              <strong>Drop a video or audio file here, or <span class="link-text">browse</span></strong>
+              <span class="dropzone-sub">Select a recording from your computer to transcribe and edit subtitles.</span>
+              <small>Supports MP4, MOV, MKV, WEBM, AVI, MP3, WAV, M4A, AAC, FLAC, OGG</small>
+            </div>
+            <div class="file-selected-card hidden" id="fileSelectedCard">
+              <div class="file-meta">
+                <div class="file-icon" id="selectedMediaIcon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+                </div>
+                <div class="file-details">
+                  <strong id="fileLabel">video.mp4</strong>
+                  <span id="selectedFileMeta">—</span>
+                </div>
+              </div>
+              <div class="file-actions">
+                <button id="replaceMediaBtn" type="button" class="btn secondary small">Replace file</button>
+                <button id="removeMediaBtn" type="button" class="btn ghost small">Remove</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="create-form-panel">
+          <div class="form-grid">
+            <div class="field">
+              <label for="language">Spoken language</label>
+              <select id="language">
+                <option value="auto">Auto Detect</option>
+                <option value="marathi">Marathi</option>
+                <option value="hindi">Hindi</option>
+                <option value="english">English</option>
+                <option value="marathi_english">Marathi + English</option>
+                <option value="hindi_english">Hindi + English</option>
+                <option value="hinglish">Hinglish</option>
+              </select>
+              <span class="field-hint">Choose mixed options when speakers switch between languages.</span>
+            </div>
+
+            <div class="field">
+              <label for="scriptMode">Output format / Writing style</label>
+              <select id="scriptMode"></select>
+              <span id="scriptModeExample" class="field-hint example-hint">—</span>
+            </div>
+
+            <div class="field">
+              <label for="projectName">Project name <span class="opt">(optional)</span></label>
+              <input id="projectName" type="text" placeholder="Defaults to media filename" autocomplete="off">
+            </div>
+
+            <div class="field">
+              <label for="maxWords">Subtitle words per cue</label>
+              <select id="maxWords">
+                <option value="3">3 words</option>
+                <option value="4" selected>4 words (default)</option>
+                <option value="5">5 words (maximum)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="audioEnhancement">Audio enhancement</label>
+              <select id="audioEnhancement">
+                <option value="auto" selected>Automatic (Recommended for quiet or noisy audio)</option>
+                <option value="off">Off (Use original audio)</option>
+                <option value="enhance">Enhanced (Reduce background noise &amp; balance volume)</option>
+              </select>
+            </div>
+
+            <div class="field summary-field">
+              <span class="field-label-text">Ready summary</span>
+              <div id="createSummaryBox" class="summary-box">Select a media file to continue.</div>
+            </div>
+          </div>
+
+          <div class="create-footer">
+            <span id="createReadyHint" class="footer-note">Media files stay on this computer during processing.</span>
+            <button id="generateBtn" type="button" class="btn primary cta-btn" disabled>Generate subtitles</button>
+          </div>
+        </div>
       </div>
-      <div class="projects-toolbar">
-        <input id="projectSearch" type="text" placeholder="Search by project name, media filename, or language…" aria-label="Search projects">
+    </section>
+
+    <!-- VIEW 2: PROCESSING -->
+    <section id="progressPanel" class="view-section hidden">
+      <div class="card progress-card">
+        <div class="progress-head">
+          <div>
+            <h2 id="progressTitle">Preparing subtitles</h2>
+            <p id="progressMessage" class="subtitle">Reading media file…</p>
+          </div>
+          <span id="progressPercent" class="progress-pct">0%</span>
+        </div>
+
+        <div class="progress-media-meta">
+          <span id="progressFilename" class="progress-file">—</span>
+          <span id="progressDuration" class="progress-dur">—</span>
+        </div>
+
+        <div class="progress-track"><div id="progressBar"></div></div>
+
+        <div class="progress-actions">
+          <button id="cancelJobBtn" type="button" class="btn secondary small">Cancel</button>
+        </div>
       </div>
+    </section>
+
+    <!-- VIEW 3: RECENT PROJECTS -->
+    <section id="projectsView" class="view-section hidden">
+      <header class="view-header">
+        <div>
+          <h1>Recent Projects</h1>
+          <p class="subtitle">Continue working on your saved subtitles.</p>
+        </div>
+        <div class="header-right">
+          <button id="projectsNewBtn" type="button" class="btn primary small">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            New Project
+          </button>
+        </div>
+      </header>
+
+      <div class="projects-controls">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+          <input id="projectSearch" type="search" placeholder="Search by title, filename, language, or format…" aria-label="Search projects">
+        </div>
+        <div class="projects-toolbar-right">
+          <select id="projectSort" aria-label="Sort projects">
+            <option value="updated_desc" selected>Last modified (newest)</option>
+            <option value="updated_asc">Last modified (oldest)</option>
+            <option value="name_asc">Title (A–Z)</option>
+            <option value="duration_desc">Duration (longest)</option>
+          </select>
+          <div class="view-switch" role="group" aria-label="Projects layout">
+            <button id="viewListBtn" type="button" class="view-switch-btn active" title="List view" aria-pressed="true">List</button>
+            <button id="viewGridBtn" type="button" class="view-switch-btn" title="Thumbnail grid view" aria-pressed="false">Grid</button>
+          </div>
+        </div>
+      </div>
+
       <div id="projectsWarning" class="warning-banner hidden"></div>
-      <div id="projectsEmpty" class="empty-state hidden">
+
+      <div id="projectsEmpty" class="card empty-state hidden">
         <strong>No projects yet</strong>
         <p>Create your first subtitle project to get started.</p>
-        <button id="emptyNewBtn" type="button" class="primary small">New Project</button>
+        <button id="emptyNewBtn" type="button" class="btn primary small">New Project</button>
       </div>
-      <div id="projectsTableWrap" class="editor-table-wrap projects-table-wrap hidden">
-        <table>
+
+      <div id="projectsTableWrap" class="card table-card hidden">
+        <table class="projects-table">
           <thead>
             <tr>
-              <th>PROJECT NAME</th>
-              <th>MEDIA FILENAME</th>
-              <th>LANGUAGE</th>
-              <th>DURATION</th>
-              <th>STATUS</th>
-              <th>LAST MODIFIED</th>
-              <th>ACTIONS</th>
+              <th>Project</th>
+              <th>File</th>
+              <th>Language</th>
+              <th>Output format</th>
+              <th>Duration</th>
+              <th>Last modified</th>
+              <th>Status</th>
+              <th class="col-actions">Actions</th>
             </tr>
           </thead>
           <tbody id="projectsBody"></tbody>
         </table>
       </div>
+
+      <div id="projectsGridWrap" class="projects-grid hidden"></div>
     </section>
 
-    <section id="setupSection" class="setup-grid">
-      <div class="panel upload-panel">
-        <div class="panel-heading"><div><h2>Source file &amp; settings</h2><p>Upload video or audio and select language, script, enhancement &amp; ASR routing.</p></div><span class="step">01</span></div>
-        <label class="dropzone" id="dropzone" for="fileInput">
-          <input id="fileInput" type="file" accept="video/*,audio/*,.mkv,.mov,.flac,.m4a,.ogg">
-          <span class="upload-icon">↑</span>
-          <strong id="fileLabel">Drop a file here or <u>browse</u></strong>
-          <small>MP4, MOV, MKV, WEBM, MP3, WAV, M4A, FLAC</small>
-        </label>
-
-        <div class="settings-grid">
-          <div class="settings-field">
-            <label for="language">Spoken language</label>
-            <select id="language">
-              <option value="auto">Auto detect</option>
-              <option value="marathi">Marathi</option>
-              <option value="hindi">Hindi</option>
-              <option value="english">English</option>
-              <option value="hinglish">Hinglish</option>
-            </select>
-          </div>
-          <div class="settings-field">
-            <label for="scriptMode">Output script</label>
-            <select id="scriptMode">
-              <option value="marathi_native">Marathi Native (Devanagari + English)</option>
-              <option value="marathi_roman">Marathi Roman (Transliterated)</option>
-              <option value="hindi_native">Hindi Native (Devanagari + English)</option>
-              <option value="hindi_roman">Hindi Roman (Transliterated)</option>
-              <option value="english">English</option>
-              <option value="hinglish">Hinglish (Roman + English)</option>
-            </select>
-          </div>
-          <div class="settings-field">
-            <label for="engine">ASR mode</label>
-            <select id="engine">
-              <option value="auto_route">Recommended (Language-Routed)</option>
-              <option value="compare">Multi-Model Compare (Evidence-Based)</option>
-              <option value="indic_conformer">AI4Bharat IndicConformer (MR / HI ONNX)</option>
-              <option value="whisper">Whisper Large-v3 (CUDA)</option>
-              <option value="hinglish_apex">Hinglish-Apex (CT2 Turbo)</option>
-              <option value="hinglish_ct2">Hinglish-Swift (CT2 Legacy)</option>
-            </select>
-          </div>
-          <div class="settings-field">
-            <label for="audioEnhancement">Audio enhancement</label>
-            <select id="audioEnhancement">
-              <option value="auto" selected>Auto (Normalize quiet / RNNoise if noisy)</option>
-              <option value="off">Off (Original unprocessed audio)</option>
-              <option value="enhance">Enhance (RNNoise + loudness normalize)</option>
-            </select>
-          </div>
+    <!-- VIEW 4: SUBTITLE EDITOR -->
+    <section id="editorPanel" class="editor-workspace hidden">
+      <header class="editor-topbar">
+        <div class="editor-top-left">
+          <button id="backToProjectsBtn" type="button" class="btn ghost small">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
+            Projects
+          </button>
+          <span class="divider-v" aria-hidden="true"></span>
+          <input id="editorProjectTitleInput" type="text" class="project-title-input" maxlength="180" aria-label="Project name" title="Edit project name">
         </div>
 
-        <div class="settings-grid compact-top">
-          <div class="settings-field">
-            <label for="maxWords">Subtitle words per cue</label>
-            <select id="maxWords">
+        <div class="editor-top-right">
+          <div class="editor-format-group" title="Adjust output format or cue length">
+            <select id="liveScriptMode" aria-label="Output format"></select>
+            <select id="liveMaxWords" aria-label="Words per cue">
               <option value="3">3 words</option>
-              <option value="4" selected>4 words (ideal)</option>
-              <option value="5">5 words (max)</option>
+              <option value="4">4 words</option>
+              <option value="5">5 words</option>
             </select>
+            <button id="resegmentBtn" type="button" class="btn secondary small" title="Re-apply output format and words per cue">Apply</button>
           </div>
-          <div class="settings-field">
-            <label for="projectName">Project name (optional)</label>
-            <input id="projectName" type="text" placeholder="Defaults to media filename">
+          <span id="saveStatus" class="save-badge saved" role="status">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+            <span id="saveStatusText">Saved</span>
+          </span>
+          <div class="export-group">
+            <select id="exportFormat" aria-label="Export format">
+              <option value="srt">SRT</option>
+              <option value="vtt">VTT</option>
+              <option value="ass">ASS</option>
+            </select>
+            <button id="exportBtn" type="button" class="btn primary small">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              Export
+            </button>
           </div>
         </div>
-
-        <details class="advanced-settings">
-          <summary>Essential processing settings</summary>
-          <div class="settings-grid compact">
-            <div class="settings-field">
-              <label for="computeType">Compute precision</label>
-              <select id="computeType">
-                <option value="int8_float16">int8_float16 (4GB VRAM safe)</option>
-                <option value="float16">float16 (high VRAM)</option>
-                <option value="int8">int8 (low VRAM / CPU)</option>
-              </select>
-            </div>
-            <div class="settings-field">
-              <label for="beamSize">Beam size</label>
-              <select id="beamSize">
-                <option value="1">1 (greedy / fast)</option>
-                <option value="3">3 (balanced)</option>
-                <option value="5" selected>5 (accuracy default)</option>
-              </select>
-            </div>
-            <label class="checkbox-field"><input id="vadFilter" type="checkbox" checked> Pause VAD with energy retry</label>
-            <label class="checkbox-field"><input id="enablePunctuation" type="checkbox" checked> Local punctuation restoration (pcs_47lang)</label>
-            <label class="checkbox-field"><input id="enableForcedAlignment" type="checkbox" checked> Acoustic forced word alignment (MMS_FA)</label>
-          </div>
-        </details>
-
-        <button id="generateBtn" class="primary" disabled>Generate subtitles <span>→</span></button>
-        <p class="microcopy" id="engineHint">Language-Routed ASR · Acoustic Word Alignment · Syntactic Cues</p>
-      </div>
-
-      <div class="panel info-panel">
-        <div class="panel-heading"><div><h2>Processing pipeline</h2><p>True local ASR accuracy without dictionary rewriting.</p></div><span class="step">02</span></div>
-        <div class="pipeline">
-          <div class="pipeline-item"><span class="pipeline-icon">◉</span><div><strong>Audio inspection &amp; enhancement</strong><small>FFmpeg extracts 16kHz PCM; optional RNNoise/loudness preserves raw source.</small></div><span class="state">READY</span></div>
-          <div class="pipeline-item"><span class="pipeline-icon">◎</span><div><strong>Language-routed ASR &amp; overlap chunking</strong><small>Explicit language routing, initial_prompt=None, 0.75s chunk overlap &amp; energy retry.</small></div><span class="state" id="deviceBadge">LOCAL GPU</span></div>
-          <div class="pipeline-item"><span class="pipeline-icon">⌁</span><div><strong>Acoustic alignment &amp; syntactic phrasing</strong><small>CTC/MMS_FA word intervals + Stanza UD clause phrasing (4w ideal, 5w hard max).</small></div><span class="state">4 WORDS</span></div>
-          <div class="pipeline-item"><span class="pipeline-icon">▤</span><div><strong>Word-level editor &amp; timeline</strong><small>Click words to edit/seek, split/merge/undo, waveform zoom, and SRT/VTT/ASS export.</small></div><span class="state">READY</span></div>
-        </div>
-        <div class="notice">
-          <strong>Accuracy note</strong>
-          <p id="engineNotice">Marathi routes to AI4Bharat IndicConformer ONNX; Hindi &amp; English route to Whisper Large-v3 (no prompt injection); Hinglish routes to Whisper-Hindi2Hinglish-Apex (CT2).</p>
-        </div>
-      </div>
-    </section>
-
-    <section id="progressPanel" class="panel progress-panel hidden">
-      <div class="panel-heading">
-        <div><h2 id="progressTitle">Transcribing</h2><p id="progressMessage">Preparing your file…</p></div>
-        <strong id="progressPercent">0%</strong>
-      </div>
-      <div class="progress-track"><div id="progressBar"></div></div>
-    </section>
-
-    <section id="editorPanel" class="panel editor-panel hidden">
-      <div class="panel-heading">
-        <div>
-          <div class="editor-title-row">
-            <h2 id="editorProjectTitle">Subtitle editor &amp; preview</h2>
-            <span id="saveStatus" class="save-badge saved">Saved</span>
-          </div>
-          <p id="resultMeta">Review cues, click words to seek, or edit timings directly.</p>
-        </div>
-        <div class="export-actions">
-          <button id="backToProjectsBtn" type="button" class="secondary small">← Recent Projects</button>
-          <select id="liveCandidate" aria-label="Transcript candidate">
-            <option value="merged">Merged Evidence</option>
-            <option value="indic_conformer">AI4Bharat</option>
-            <option value="whisper">Whisper</option>
-            <option value="hinglish_apex">Hinglish-Apex</option>
-            <option value="hinglish_ct2">Hinglish-Swift</option>
-          </select>
-          <select id="liveScriptMode" aria-label="Output script">
-            <option value="marathi_native">Marathi Native</option>
-            <option value="marathi_roman">Marathi Roman</option>
-            <option value="hindi_native">Hindi Native</option>
-            <option value="hindi_roman">Hindi Roman</option>
-            <option value="english">English</option>
-            <option value="hinglish">Hinglish</option>
-          </select>
-          <select id="liveMaxWords" aria-label="Words per cue">
-            <option value="3">3w</option>
-            <option value="4">4w</option>
-            <option value="5">5w</option>
-          </select>
-          <button id="resegmentBtn" type="button" class="secondary small" title="Switch script/segmentation without re-running ASR">Apply</button>
-          <select id="exportFormat"><option value="srt">SRT</option><option value="vtt">VTT</option><option value="ass">ASS</option><option value="json">JSON</option></select>
-          <button id="exportBtn" type="button" class="primary small">Export ↓</button>
-        </div>
-      </div>
+      </header>
 
       <div id="projectWarningBanner" class="warning-banner hidden"></div>
 
-      <div id="mediaPreviewWrap" class="media-preview hidden">
-        <video id="videoPlayer" controls class="hidden"></video>
-        <audio id="audioPlayer" controls class="hidden"></audio>
-        <div id="liveCaption" class="live-caption">—</div>
-        <div class="timeline-shell">
-          <div class="timeline-controls">
-            <span>Timeline &amp; waveform (click to seek)</span>
-            <div class="timeline-right">
-              <label for="timelineZoom">Zoom</label>
-              <select id="timelineZoom">
-                <option value="1" selected>1x</option>
-                <option value="2">2x</option>
-                <option value="4">4x</option>
-                <option value="8">8x</option>
-              </select>
+      <div class="editor-split">
+        <!-- Left: Video / Audio Preview -->
+        <div id="mediaPreviewWrap" class="card preview-pane">
+          <div class="video-stage">
+            <video id="videoPlayer" controls class="hidden"></video>
+            <div id="audioPlaceholder" class="audio-stage hidden">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+              <audio id="audioPlayer" controls class="hidden"></audio>
+            </div>
+            <div id="liveCaption" class="caption-overlay" aria-live="polite">—</div>
+          </div>
+          <div class="preview-statusbar">
+            <button id="previewPlayBtn" type="button" class="btn secondary small" title="Play or pause preview (Space when outside inputs)">Play</button>
+            <span id="previewTimeReadout" class="time-readout">00:00.0 / 00:00.0</span>
+            <span id="previewStateLabel" class="preview-state">Paused</span>
+          </div>
+        </div>
+
+        <!-- Right: Toolbar + Cue Rows -->
+        <div class="card cues-pane">
+          <div class="editor-toolbar">
+            <div class="toolbar-primary">
+              <button id="undoBtn" type="button" class="btn secondary small icon-text" disabled title="Undo (Ctrl+Z)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+                <span>Undo</span>
+              </button>
+              <button id="redoBtn" type="button" class="btn secondary small icon-text" disabled title="Redo (Ctrl+Y)">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>
+                <span>Redo</span>
+              </button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button id="splitCueBtn" type="button" class="btn secondary small" title="Split active cue at playhead or selected word">Split</button>
+              <button id="mergeCueBtn" type="button" class="btn secondary small" title="Merge active or selected cue with next cue">Merge</button>
+              <button id="addCueBtn" type="button" class="btn secondary small" title="Insert a new cue">+ Add cue</button>
+              <div class="toolbar-spacer"></div>
+              <button id="toggleFindBtn" type="button" class="btn ghost small" title="Find and replace text">Find &amp; Replace</button>
+            </div>
+
+            <div id="findReplaceBar" class="toolbar-secondary hidden">
+              <input id="findInput" type="text" placeholder="Find text…" aria-label="Find text">
+              <input id="replaceInput" type="text" placeholder="Replace with…" aria-label="Replace text">
+              <button id="findNextBtn" type="button" class="btn secondary small">Find next</button>
+              <button id="replaceOneBtn" type="button" class="btn secondary small">Replace</button>
+              <button id="replaceAllBtn" type="button" class="btn secondary small">Replace all</button>
+              <span id="findCount" class="find-count"></span>
+            </div>
+
+            <div id="wordInspector" class="word-inspector hidden">
+              <span class="inspector-title">Word</span>
+              <input id="selectedWordInput" type="text" placeholder="Word text" aria-label="Selected word text">
+              <label class="word-time-label" title="Word start (seconds)">Start
+                <input id="selectedWordStartInput" type="number" step="0.01" min="0" aria-label="Word start time">
+              </label>
+              <label class="word-time-label" title="Word end (seconds)">End
+                <input id="selectedWordEndInput" type="number" step="0.01" min="0" aria-label="Word end time">
+              </label>
+              <button id="playWordBtn" type="button" class="btn secondary small" title="Play selected word">Play</button>
+              <button id="moveWordPrevBtn" type="button" class="btn secondary small" title="Move word to previous cue">← Prev</button>
+              <button id="moveWordNextBtn" type="button" class="btn secondary small" title="Move word to next cue">Next →</button>
+              <button id="deleteWordBtn" type="button" class="btn danger small" title="Delete selected word">Delete</button>
+              <button id="clearWordSelBtn" type="button" class="btn ghost small" title="Close word tools" aria-label="Deselect word">×</button>
             </div>
           </div>
-          <div id="timelineScroll" class="timeline-scroll">
-            <canvas id="timelineCanvas" width="900" height="84"></canvas>
+
+          <div class="cue-list-scroll" id="cueListScroll">
+            <table class="cues-table">
+              <thead>
+                <tr>
+                  <th class="col-num">#</th>
+                  <th class="col-time">Start</th>
+                  <th class="col-time">End</th>
+                  <th>Subtitle &amp; Words</th>
+                  <th class="col-cue-act">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="segmentsBody"></tbody>
+            </table>
+          </div>
+
+          <div class="editor-footer">
+            <span id="segmentCount">0 cues</span>
+            <span class="footer-hint">Click cue # to seek · Click any word chip for word tools · Ctrl+Z / Ctrl+Y</span>
           </div>
         </div>
       </div>
 
-      <div class="editor-toolbar">
-        <div class="toolbar-group">
-          <button id="undoBtn" type="button" class="secondary small" disabled title="Undo (Ctrl+Z)">↶ Undo</button>
-          <button id="redoBtn" type="button" class="secondary small" disabled title="Redo (Ctrl+Y)">↷ Redo</button>
-          <button id="splitCueBtn" type="button" class="secondary small" title="Split active cue at playhead or selected word">Split cue</button>
-          <button id="addCueBtn" type="button" class="secondary small">＋ Add cue</button>
-        </div>
-        <div id="wordInspector" class="word-inspector hidden">
-          <span class="inspector-label">Word:</span>
-          <input id="selectedWordInput" type="text" placeholder="Selected word">
-          <span id="selectedWordTime" class="word-time-tag">0.00s</span>
-          <button id="playWordBtn" type="button" class="secondary small">▶ Play</button>
-          <button id="moveWordPrevBtn" type="button" class="secondary small" title="Move word to previous cue">← Cue</button>
-          <button id="moveWordNextBtn" type="button" class="secondary small" title="Move word to next cue">Cue →</button>
-          <button id="deleteWordBtn" type="button" class="danger small">Del word</button>
-        </div>
-        <div class="find-replace-bar">
-          <input id="findInput" type="text" placeholder="Find text…">
-          <input id="replaceInput" type="text" placeholder="Replace with…">
-          <button id="findNextBtn" type="button" class="secondary small">Find</button>
-          <button id="replaceOneBtn" type="button" class="secondary small">Replace</button>
-          <button id="replaceAllBtn" type="button" class="secondary small">Replace all</button>
-          <span id="findCount" class="find-count"></span>
-        </div>
-      </div>
-
-      <details class="comparison-box" id="comparisonBox">
-        <summary>Transcript comparison &amp; flagged disagreements (<span id="disagreeCount">0</span>)</summary>
-        <div class="compare-grid">
-          <div class="compare-card">
-            <small>WHISPER RAW TRANSCRIPT (UNALTERED)</small>
-            <p id="compareWhisperText">—</p>
+      <!-- Bottom: Compact Timeline -->
+      <div class="card timeline-card">
+        <div class="timeline-head">
+          <div class="timeline-left">
+            <button id="timelinePlayBtn" type="button" class="btn secondary small" title="Play or pause">Play</button>
+            <span id="timelineTimecode" class="time-readout">00:00.000</span>
+            <span class="timeline-hint">Click waveform to seek</span>
           </div>
-          <div class="compare-card">
-            <small id="compareSecondaryLabel">SECONDARY RAW TRANSCRIPT (UNALTERED)</small>
-            <p id="compareIndicText">—</p>
-          </div>
-          <div class="compare-card full">
-            <small id="finalCompareLabel">FINAL TRANSCRIPT</small>
-            <p id="compareFinalText">—</p>
+          <div class="timeline-right">
+            <label for="timelineZoom">Zoom</label>
+            <select id="timelineZoom">
+              <option value="1" selected>1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+              <option value="8">8x</option>
+            </select>
           </div>
         </div>
-        <div class="disagreement-wrap">
-          <small>FLAGGED MODEL DISAGREEMENTS &amp; UNCERTAIN SPANS (CLICK TO SEEK)</small>
-          <div id="disagreementList" class="disagreement-list"></div>
+        <div id="timelineScroll" class="timeline-scroll">
+          <canvas id="timelineCanvas" width="900" height="68"></canvas>
         </div>
-        <div class="disagreement-wrap">
-          <small>EVIDENCE TRANSFERS</small>
-          <div id="termChangeList" class="term-change-list"></div>
-        </div>
-      </details>
-
-      <div class="editor-table-wrap">
-        <table>
-          <thead><tr><th>#</th><th>START</th><th>END</th><th>SUBTITLE &amp; WORD CHIPS (CLICK WORD TO INSPECT / SEEK)</th><th>CUE ACTIONS</th></tr></thead>
-          <tbody id="segmentsBody"></tbody>
-        </table>
       </div>
-      <div class="editor-footer">
-        <span id="segmentCount">0 subtitle cues</span>
-        <span>Click cue # or waveform to seek · Click word chip to inspect/move/delete · Ctrl+Z / Ctrl+Y undo</span>
-      </div>
-
-      <details class="diagnostics-box" id="diagnosticsBox">
-        <summary>Processing diagnostics, GPU provider &amp; alignment notes</summary>
-        <div class="diag-grid" id="diagGrid"></div>
-        <div class="raw-transcript">
-          <p id="alignmentNotes" class="align-notes"></p>
-        </div>
-      </details>
     </section>
 
-    <div id="errorBox" class="error-box hidden"></div>
-    <footer>SUBTITLE STUDIO <span>·</span> LOCAL MVP 0.4</footer>
+    <!-- VIEW 5: SETTINGS & DEVELOPER DIAGNOSTICS -->
+    <section id="settingsView" class="view-section hidden">
+      <header class="view-header">
+        <div>
+          <h1>Settings</h1>
+          <p class="subtitle">Customize appearance, subtitle defaults, and local connection.</p>
+        </div>
+      </header>
+
+      <div class="settings-stack">
+        <div class="card settings-card">
+          <h2>Appearance</h2>
+          <div class="settings-row">
+            <div>
+              <strong>Theme</strong>
+              <p class="row-desc">Light theme is enabled by default.</p>
+            </div>
+            <select id="prefTheme" aria-label="Theme preference">
+              <option value="light">Light (Default)</option>
+              <option value="dark">Dark</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Subtitle preferences</h2>
+          <div class="settings-row">
+            <div>
+              <strong>Default words per cue</strong>
+              <p class="row-desc">Target number of words grouped onto each subtitle line (max 5).</p>
+            </div>
+            <select id="prefMaxWords" aria-label="Default words per cue">
+              <option value="3">3 words</option>
+              <option value="4">4 words</option>
+              <option value="5">5 words</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <strong>Preferred writing style</strong>
+              <p class="row-desc">Default writing preference when starting new projects.</p>
+            </div>
+            <select id="prefWritingStyle" aria-label="Preferred writing style">
+              <option value="mixed">Preserve Mixed Language</option>
+              <option value="native">Native Script</option>
+              <option value="roman">Roman Script</option>
+            </select>
+          </div>
+          <div class="settings-row">
+            <div>
+              <strong>Default export format</strong>
+              <p class="row-desc">Format preselected in the editor header.</p>
+            </div>
+            <select id="prefExportFormat" aria-label="Default export format">
+              <option value="srt">SRT</option>
+              <option value="vtt">VTT</option>
+              <option value="ass">ASS</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <h2>Connection</h2>
+          <div class="settings-row">
+            <div>
+              <strong>Local processing status</strong>
+              <p class="row-desc" id="settingsConnDesc">Connected on this device.</p>
+            </div>
+            <div class="conn-actions">
+              <span class="conn-pill" id="settingsConnPill"><span class="status-dot" id="settingsConnDot"></span> <span id="settingsConnState">Connected</span></span>
+              <button id="settingsConnectBtn" type="button" class="btn secondary small">Reconnect</button>
+            </div>
+          </div>
+          <div class="instructions-box">
+            <strong>Connecting from a hosted browser</strong>
+            <p>Start the Windows application (<code>run_windows.bat</code> at <code>http://127.0.0.1:8000</code>), then click <b>Connect</b> above and allow Chrome's Local Network Access prompt if asked.</p>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <div class="settings-row no-border">
+            <div>
+              <strong>Developer diagnostics</strong>
+              <p class="row-desc">Processing timings, GPU telemetry, alignment logs, and raw transcript comparison.</p>
+            </div>
+            <label class="switch-label">
+              <input id="devModeToggle" type="checkbox">
+              <span>Show diagnostics</span>
+            </label>
+          </div>
+
+          <div id="devDiagnosticsSection" class="dev-diagnostics hidden">
+            <div class="dev-subsection">
+              <h3>Backend &amp; Project Diagnostics</h3>
+              <div id="diagGrid" class="diag-grid"></div>
+              <p id="alignmentNotes" class="align-notes"></p>
+            </div>
+
+            <div id="comparisonWrap" class="dev-subsection hidden">
+              <div class="dev-head">
+                <h3>Raw Transcript &amp; Candidate Comparison</h3>
+                <div class="dev-cand-row">
+                  <select id="liveCandidate" aria-label="Transcript candidate source">
+                    <option value="merged">Merged (Recommended)</option>
+                    <option value="indic_conformer">IndicConformer</option>
+                    <option value="whisper">Whisper Large-v3</option>
+                    <option value="hinglish_apex">Hinglish-Apex</option>
+                  </select>
+                  <button id="devApplyCandidateBtn" type="button" class="btn secondary small">Apply Candidate</button>
+                </div>
+              </div>
+              <div class="compare-grid">
+                <div class="compare-card">
+                  <small>CANDIDATE A</small>
+                  <p id="compareWhisperText">—</p>
+                </div>
+                <div class="compare-card">
+                  <small id="compareSecondaryLabel">CANDIDATE B</small>
+                  <p id="compareIndicText">—</p>
+                </div>
+                <div class="compare-card full">
+                  <small id="finalCompareLabel">FINAL TRANSCRIPT</small>
+                  <p id="compareFinalText">—</p>
+                </div>
+              </div>
+              <div class="disagreement-wrap">
+                <small>DISAGREEMENTS (<span id="disagreeCount">0</span>)</small>
+                <div id="disagreementList" class="disagreement-list"></div>
+              </div>
+              <div class="disagreement-wrap">
+                <small>EVIDENCE TRANSFERS</small>
+                <div id="termChangeList" class="term-change-list"></div>
+              </div>
+            </div>
+
+            <div class="dev-subsection">
+              <h3>Error Log</h3>
+              <div id="devErrorLog" class="dev-log">No errors recorded in this session.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
+<!-- Rename Modal -->
 <div id="renameModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="renameModalTitle">
   <div class="modal-card">
     <h3 id="renameModalTitle">Rename project</h3>
-    <p class="modal-desc">Update the display name without changing project files or ID.</p>
+    <p class="modal-desc">Update the project display name without changing saved files.</p>
     <input id="renameInput" type="text" maxlength="180" placeholder="Enter project name">
     <div class="modal-actions">
-      <button id="renameCancelBtn" type="button" class="secondary small">Cancel</button>
-      <button id="renameConfirmBtn" type="button" class="primary small">Save name</button>
+      <button id="renameCancelBtn" type="button" class="btn secondary small">Cancel</button>
+      <button id="renameConfirmBtn" type="button" class="btn primary small">Save name</button>
     </div>
   </div>
 </div>
 
+<!-- Delete Confirmation Modal -->
 <div id="deleteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
   <div class="modal-card">
     <h3 id="deleteModalTitle">Delete project</h3>
     <p class="modal-project-name" id="deleteProjectLabel"></p>
     <p class="modal-desc">Are you sure you want to delete this project? All project files, generated subtitles and saved edits will be permanently deleted. This action cannot be undone.</p>
     <div class="modal-actions">
-      <button id="deleteCancelBtn" type="button" class="secondary small">Cancel</button>
-      <button id="deleteConfirmBtn" type="button" class="danger small">Delete Project</button>
+      <button id="deleteCancelBtn" type="button" class="btn secondary small">Cancel</button>
+      <button id="deleteConfirmBtn" type="button" class="btn danger small">Delete Project</button>
     </div>
   </div>
 </div>
 
-<script src="/static/app.js"></script>
-</body></html>
+<script src="/static/app.js?v=20261128b"></script>
+</body>
+</html>

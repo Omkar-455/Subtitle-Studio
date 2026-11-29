@@ -38,18 +38,71 @@ SUPPORTED_LANGUAGES: dict[str, str | None] = {
     "marathi": "mr",
     "hindi": "hi",
     "english": "en",
+    "marathi_english": "mr",
+    "hindi_english": "hi",
     "hinglish": None,
 }
 
-# Verified 6 output script choices (plus legacy alias mapping handled in script_processor.py)
+# Verified output script modes + mixed-script representations + legacy alias mapping
 SUPPORTED_SCRIPT_MODES = (
+    "preserve_mixed",
+    "native",
+    "roman",
     "marathi_native",
     "marathi_roman",
+    "marathi_english",
+    "marathi_roman_mixed",
     "hindi_native",
     "hindi_roman",
+    "hindi_english",
     "english",
     "hinglish",
 )
+
+LEGACY_SCRIPT_MODE_ALIASES: dict[str, str] = {
+    "roman_hinglish": "hinglish",
+    "mixed": "preserve_mixed",
+}
+
+LANGUAGE_SCRIPT_OPTIONS: dict[str, list[dict[str, str]]] = {
+    "auto": [
+        {"value": "preserve_mixed", "label": "Preserve Mixed Language (recommended)", "example": "Keeps Marathi/Hindi in Devanagari and spoken English words in English."},
+        {"value": "native", "label": "Native Script", "example": "Outputs detected Indian language in native script."},
+        {"value": "roman", "label": "Roman Script", "example": "Transliterates Devanagari speech cleanly into readable Roman script."},
+    ],
+    "marathi": [
+        {"value": "marathi_native", "label": "Native Script", "example": "Standard Marathi Devanagari script."},
+        {"value": "marathi_roman", "label": "Roman Script", "example": "Transliterates Marathi Devanagari into Roman Marathi."},
+        {"value": "marathi_english", "label": "Marathi + English (Mixed Script)", "example": "आज आपण एक important topic discuss करणार आहोत."},
+        {"value": "marathi_roman_mixed", "label": "Roman Marathi + English", "example": "Aaj apan ek important topic discuss karnaar aahot."},
+    ],
+    "hindi": [
+        {"value": "hindi_native", "label": "Native Script", "example": "Standard Hindi Devanagari script."},
+        {"value": "hindi_roman", "label": "Roman Script", "example": "Transliterates Hindi Devanagari into Roman Hindi."},
+        {"value": "hindi_english", "label": "Hindi + English (Mixed Script)", "example": "आज हम एक important topic discuss करने वाले हैं।"},
+        {"value": "hinglish", "label": "Roman Hinglish", "example": "Aaj hum ek important topic discuss karne wale hain."},
+    ],
+    "marathi_english": [
+        {"value": "marathi_english", "label": "Marathi + English (Mixed Script)", "example": "आज आपण एक important topic discuss करणार आहोत."},
+        {"value": "marathi_roman_mixed", "label": "Roman Marathi + English", "example": "Aaj apan ek important topic discuss karnaar aahot."},
+    ],
+    "hindi_english": [
+        {"value": "hindi_english", "label": "Hindi + English (Mixed Script)", "example": "आज हम एक important topic discuss करने वाले हैं।"},
+        {"value": "hinglish", "label": "Roman Hinglish", "example": "Aaj hum ek important topic discuss karne wale hain."},
+    ],
+    "hinglish": [
+        {"value": "hinglish", "label": "Roman Hinglish", "example": "Aaj hum ek important topic discuss karne wale hain."},
+        {"value": "hindi_english", "label": "Hindi + English (Mixed Script)", "example": "आज हम एक important topic discuss करने वाले हैं।"},
+    ],
+    "english": [
+        {"value": "english", "label": "English", "example": "Standard English subtitles."},
+    ],
+}
+
+
+def is_valid_script_mode(mode: str | None) -> bool:
+    clean = (mode or "").lower().strip()
+    return clean in SUPPORTED_SCRIPT_MODES or clean in LEGACY_SCRIPT_MODE_ALIASES
 
 
 class StudioSettings(BaseModel):

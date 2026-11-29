@@ -1,15 +1,65 @@
 const $ = (id) => document.getElementById(id);
 
-// Centralized API Client: routes same-origin locally or explicitly to http://127.0.0.1:8000 when hosted on Vercel.
+// ---------- Preferences & Theme ----------
+const PREFS_STORAGE_KEY = 'subtitleStudio.uiPrefs.v1';
+const defaultPrefs = {
+  theme: 'light',
+  maxWords: '4',
+  writingStyle: 'mixed',
+  exportFormat: 'srt',
+  projectsView: 'list',
+  devMode: false,
+};
+
+function loadUiPrefs() {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { ...defaultPrefs };
+    return { ...defaultPrefs, ...JSON.parse(raw) };
+  } catch (_) {
+    return { ...defaultPrefs };
+  }
+}
+
+function saveUiPrefs(patch) {
+  const next = { ...uiPrefs, ...patch };
+  uiPrefs = next;
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(next));
+  } catch (_) { }
+  return next;
+}
+
+let uiPrefs = loadUiPrefs();
+
+function applyTheme(theme) {
+  const clean = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', clean);
+  if ($('prefTheme')) $('prefTheme').value = clean;
+  drawTimeline();
+}
+
+// ---------- Centralized Local/Hosted API Client ----------
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 const LOCAL_BACKEND_ORIGIN = 'http://127.0.0.1:8000';
 const CLIENT_HEADER_NAME = 'X-Subtitle-Studio-Client';
 const CLIENT_HEADER_VALUE = 'subtitle-studio-web';
 
+const errorHistory = [];
+
+function recordDeveloperLog(msg) {
+  const stamp = new Date().toLocaleTimeString();
+  errorHistory.unshift(`[${stamp}] ${msg}`);
+  if (errorHistory.length > 40) errorHistory.pop();
+  if ($('devErrorLog')) {
+    $('devErrorLog').textContent = errorHistory.length ? errorHistory.join('\n') : 'No errors recorded in this session.';
+  }
+}
+
 const apiClient = {
   isHostedOrigin: !LOCAL_HOSTNAMES.has(window.location.hostname),
   baseUrl: !LOCAL_HOSTNAMES.has(window.location.hostname) ? LOCAL_BACKEND_ORIGIN : '',
-  connected: !LOCAL_HOSTNAMES.has(window.location.hostname),
+  connected: false,
 
   url(path) {
     const raw = String(path || '');
@@ -51,7 +101,6 @@ const apiClient = {
     try {
       return await fetch(targetUrl, init);
     } catch (err) {
-      // Retry without Chrome-specific targetAddressSpace if another browser throws TypeError on unknown RequestInit property
       if (init.targetAddressSpace && err instanceof TypeError && /targetAddressSpace/i.test(String(err.message || ''))) {
         const fallbackInit = { ...init };
         delete fallbackInit.targetAddressSpace;
@@ -63,7 +112,7 @@ const apiClient = {
 
   async requestJson(path, options = {}, { allowDisconnected = false } = {}) {
     if (this.isHostedOrigin && !this.connected && !allowDisconnected) {
-      throw new Error('Not connected to local backend. Click "Connect to this computer" to connect to http://127.0.0.1:8000.');
+      throw new Error('Not connected to this computer. Click "Connect to this computer" to connect.');
     }
     let res;
     try {
@@ -71,17 +120,17 @@ const apiClient = {
     } catch (err) {
       if (this.isHostedOrigin) {
         const permState = await this.checkLocalNetworkPermission();
-        this.setConnectionState('disconnected', 'Disconnected');
+        this.setConnectionState('disconnected');
         if (permState === 'denied') {
           throw new Error(
-            'Chrome blocked Local Network Access to http://127.0.0.1:8000. Open site settings in Chrome address bar, allow Local network access, and click Connect again.'
+            'Chrome blocked Local Network Access. Allow Local network access in site settings for this page, then click Connect again.'
           );
         }
         throw new Error(
-          'Cannot reach your local Windows backend at http://127.0.0.1:8000. Start Subtitle Studio locally (run_windows.bat) and allow Chrome Local Network Access if prompted.'
+          'Could not reach local backend at http://127.0.0.1:8000. Start Subtitle Studio on this computer and allow Chrome Local Network Access if prompted.'
         );
       }
-      throw new Error(`Network request failed: ${err.message || err}`);
+      throw new Error(`Connection error: ${err.message || err}`);
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -121,7 +170,7 @@ const apiClient = {
 
   async downloadFile(downloadPath, filename) {
     if (this.isHostedOrigin && !this.connected) {
-      throw new Error('Not connected to local backend (http://127.0.0.1:8000).');
+      throw new Error('Not connected to local backend.');
     }
     const res = await this._rawFetch(downloadPath, { method: 'GET' });
     if (!res.ok) throw new Error(`Export download failed (${res.status})`);
@@ -155,56 +204,65 @@ const apiClient = {
     }).catch(() => {});
   },
 
-  setConnectionState(state, label) {
-    const pill = $('connectionPill');
-    const dot = $('connectionDot');
-    const sideDot = $('sideDot');
-    const sideText = $('sideNoteText');
-    const banner = $('localConnectBanner');
-    const topBtn = $('connectLocalBtn');
-
+  setConnectionState(state) {
     this.connected = state === 'connected';
-    pill.classList.toggle('disconnected', state === 'disconnected');
-    dot.classList.remove('disconnected', 'connecting');
-    sideDot.classList.remove('disconnected', 'connecting');
+    const label = state === 'connected' ? 'Connected' : (state === 'connecting' ? 'Connecting…' : 'Disconnected');
 
-    if (state === 'disconnected') {
-      dot.classList.add('disconnected');
-      sideDot.classList.add('disconnected');
-    } else if (state === 'connecting') {
-      dot.classList.add('connecting');
-      sideDot.classList.add('connecting');
+    [$('connectionDot'), $('headerDot'), $('settingsConnDot')].forEach((dot) => {
+      if (!dot) return;
+      dot.classList.remove('disconnected', 'connecting');
+      if (state === 'disconnected') dot.classList.add('disconnected');
+      if (state === 'connecting') dot.classList.add('connecting');
+    });
+
+    if ($('connectionStatusText')) $('connectionStatusText').textContent = label;
+    if ($('headerConnText')) $('headerConnText').textContent = label;
+    if ($('mobileConnBadge')) $('mobileConnBadge').textContent = label;
+    if ($('settingsConnState')) $('settingsConnState').textContent = label;
+
+    [$('connectionPill'), $('settingsConnPill')].forEach((pill) => {
+      if (pill) pill.classList.toggle('disconnected', state === 'disconnected');
+    });
+
+    if ($('settingsConnDesc')) {
+      $('settingsConnDesc').textContent = this.connected
+        ? (this.isHostedOrigin ? 'Connected to http://127.0.0.1:8000 on this device.' : 'Connected on this device.')
+        : 'Waiting to connect to http://127.0.0.1:8000.';
     }
 
-    if (label) $('gpuStatusPill').textContent = label;
+    if ($('settingsConnectBtn')) {
+      $('settingsConnectBtn').textContent = this.connected ? 'Reconnect' : 'Connect to this computer';
+      $('settingsConnectBtn').disabled = state === 'connecting';
+    }
+
     if (this.isHostedOrigin) {
-      topBtn.classList.remove('hidden');
-      topBtn.textContent = this.connected ? 'Reconnect local PC' : 'Connect to this computer';
-      topBtn.disabled = state === 'connecting';
+      $('connectionPill').classList.remove('hidden');
+      $('connectLocalBtn').classList.remove('hidden');
+      $('connectLocalBtn').textContent = this.connected ? 'Reconnect' : 'Connect to this computer';
+      $('connectLocalBtn').disabled = state === 'connecting';
       if ($('bannerConnectBtn')) $('bannerConnectBtn').disabled = state === 'connecting';
-      banner.classList.toggle('hidden', this.connected);
-      sideText.textContent = this.connected
-        ? 'Connected to http://127.0.0.1:8000'
-        : 'Hosted UI · waiting for local PC';
+      $('localConnectBanner').classList.toggle('hidden', this.connected);
     } else {
-      topBtn.classList.add('hidden');
-      banner.classList.add('hidden');
-      sideText.textContent = 'Processing stays on this device';
+      $('connectionPill').classList.add('hidden');
+      $('connectLocalBtn').classList.add('hidden');
+      $('localConnectBanner').classList.add('hidden');
     }
+
     updateGenerateButtonState();
   },
 };
 
-function updateGenerateButtonState() {
-  if ($('generateBtn')) {
-    $('generateBtn').disabled = !selectedFile || (apiClient.isHostedOrigin && !apiClient.connected);
-  }
-}
+// ---------- Application State ----------
+const SUPPORTED_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.mp3', '.wav', '.m4a', '.aac', '.flac', '.ogg']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi']);
 
 let selectedFile = null;
+let selectedFileValid = false;
+let selectedFileDurationSec = null;
 let currentJob = null;
 let currentProjectId = null;
 let currentProjectName = '';
+let currentProjectLanguage = 'auto';
 let currentProjectDetectedLanguage = '';
 let currentDurationSec = 0;
 let segments = [];
@@ -213,12 +271,13 @@ let pollHandle = null;
 let saveDebounceTimer = null;
 let hasUnsavedChanges = false;
 let isSaving = false;
+let isExporting = false;
 let latestSaveSeq = 0;
 let pendingRenameId = null;
 let pendingDeleteId = null;
 let allProjectsCache = [];
+let openRowMenuEl = null;
 
-// Word-level editor & Undo/Redo & Timeline state
 let selectedWordLoc = null; // { cueIdx, wordIdx }
 let undoStack = [];
 let redoStack = [];
@@ -226,59 +285,211 @@ let waveformPeaks = [];
 let findQuery = '';
 let findMatches = [];
 let findCursor = -1;
+let lastActiveCueIdx = -1;
+let lastHealthSnapshot = null;
 
-const ENGINE_NOTES = {
-  auto_route: 'Routes Marathi -> AI4Bharat IndicConformer ONNX; Hindi & English -> Whisper Large-v3 (no prompt injection); Hinglish -> Whisper-Hindi2Hinglish-Apex (CT2).',
-  compare: 'Runs two independent ASR models, preserves both raw transcripts untouched, aligns temporally, and flags disagreements.',
-  indic_conformer: 'AI4Bharat IndicConformer ONNX CTC (fp32 CUDA when available). Emits quantized CTC frames & supports acoustic MMS_FA refinement.',
-  whisper: 'Whisper Large-v3 CUDA with initial_prompt=None, 0.75s chunk overlap deduplication, and audio-energy VAD safety retry.',
-  hinglish_apex: 'Oriserve Whisper-Hindi2Hinglish-Apex (CT2 Whisper-Large-v3-Turbo fine-tune) for conversational Hinglish & Indian-accented English.',
-  hinglish_ct2: 'Legacy Whisper-Hindi2Hinglish-Swift (CT2 Whisper-base) retained for baseline comparison.',
+// Internal backend defaults preserved without exposing AI configuration controls
+let backendDefaults = {
+  engine: 'auto_route',
+  compute_type: 'int8_float16',
+  beam_size: 5,
+  vad_filter: true,
+  enable_punctuation: true,
+  enable_forced_alignment: true,
 };
 
+// ---------- Spoken Language & Mixed-Script Mapping ----------
+const LANGUAGE_LABELS = {
+  auto: 'Auto Detect',
+  mr: 'Marathi',
+  marathi: 'Marathi',
+  hi: 'Hindi',
+  hindi: 'Hindi',
+  en: 'English',
+  english: 'English',
+  marathi_english: 'Marathi + English',
+  hindi_english: 'Hindi + English',
+  hinglish: 'Hinglish',
+};
+
+const SCRIPT_MODE_LABELS = {
+  preserve_mixed: 'Preserve Mixed Language',
+  native: 'Native Script',
+  roman: 'Roman Script',
+  marathi_native: 'Native Script',
+  marathi_roman: 'Roman Script',
+  marathi_english: 'Marathi + English',
+  marathi_roman_mixed: 'Roman Marathi + English',
+  hindi_native: 'Native Script',
+  hindi_roman: 'Roman Script',
+  hindi_english: 'Hindi + English',
+  english: 'English',
+  hinglish: 'Roman Hinglish',
+  roman_hinglish: 'Roman Hinglish',
+};
+
+const DEFAULT_SCRIPT_OPTIONS = {
+  auto: [
+    { value: 'preserve_mixed', label: 'Preserve Mixed Language (recommended)', example: 'Keeps Marathi/Hindi in Devanagari and English words in English.' },
+    { value: 'native', label: 'Native Script', example: 'Outputs the detected Indian language in native script.' },
+    { value: 'roman', label: 'Roman Script', example: 'Transliterates Devanagari speech cleanly into readable Roman script.' },
+  ],
+  marathi: [
+    { value: 'marathi_native', label: 'Native Script', example: 'Standard Marathi Devanagari script.' },
+    { value: 'marathi_roman', label: 'Roman Script', example: 'Transliterates Marathi Devanagari into Roman Marathi.' },
+    { value: 'marathi_english', label: 'Marathi + English', example: 'आज आपण एक important topic discuss करणार आहोत.' },
+    { value: 'marathi_roman_mixed', label: 'Roman Marathi + English', example: 'Aaj apan ek important topic discuss karnaar aahot.' },
+  ],
+  hindi: [
+    { value: 'hindi_native', label: 'Native Script', example: 'Standard Hindi Devanagari script.' },
+    { value: 'hindi_roman', label: 'Roman Script', example: 'Transliterates Hindi Devanagari into Roman Hindi.' },
+    { value: 'hindi_english', label: 'Hindi + English', example: 'आज हम एक important topic discuss करने वाले हैं।' },
+    { value: 'hinglish', label: 'Roman Hinglish', example: 'Aaj hum ek important topic discuss karne wale hain.' },
+  ],
+  marathi_english: [
+    { value: 'marathi_english', label: 'Marathi + English', example: 'आज आपण एक important topic discuss करणार आहोत.' },
+    { value: 'marathi_roman_mixed', label: 'Roman Marathi + English', example: 'Aaj apan ek important topic discuss karnaar aahot.' },
+  ],
+  hindi_english: [
+    { value: 'hindi_english', label: 'Hindi + English', example: 'आज हम एक important topic discuss करने वाले हैं।' },
+    { value: 'hinglish', label: 'Roman Hinglish', example: 'Aaj hum ek important topic discuss karne wale hain.' },
+  ],
+  hinglish: [
+    { value: 'hinglish', label: 'Roman Hinglish', example: 'Aaj hum ek important topic discuss karne wale hain.' },
+    { value: 'hindi_english', label: 'Hindi + English', example: 'आज हम एक important topic discuss करने वाले हैं।' },
+  ],
+  english: [
+    { value: 'english', label: 'English', example: 'Standard English subtitles.' },
+  ],
+};
+
+let languageScriptOptions = { ...DEFAULT_SCRIPT_OPTIONS };
+
+function normalizeLangKey(langValue) {
+  const l = String(langValue || 'auto').toLowerCase().trim();
+  if (l === 'mr') return 'marathi';
+  if (l === 'hi') return 'hindi';
+  if (l === 'en') return 'english';
+  return languageScriptOptions[l] ? l : 'auto';
+}
+
+function getWritingStyleChoices(langValue) {
+  return languageScriptOptions[normalizeLangKey(langValue)] || languageScriptOptions.auto;
+}
+
+function formatLanguageLabel(code) {
+  const c = String(code || 'auto').toLowerCase().trim();
+  return LANGUAGE_LABELS[c] || c.toUpperCase();
+}
+
+function formatScriptModeLabel(mode) {
+  const m = String(mode || '').toLowerCase().trim();
+  return SCRIPT_MODE_LABELS[m] || m || 'Native Script';
+}
+
+function updateScriptModeHint() {
+  const sel = $('scriptMode');
+  const hint = $('scriptModeExample');
+  if (!sel || !hint) return;
+  const choices = getWritingStyleChoices($('language').value);
+  const found = choices.find((c) => c.value === sel.value) || choices[0];
+  hint.textContent = found?.example || '';
+}
+
+function updateCreateSummary() {
+  const box = $('createSummaryBox');
+  const note = $('createReadyHint');
+  if (!box) return;
+  const langLabel = formatLanguageLabel($('language').value);
+  const scriptLabel = formatScriptModeLabel($('scriptMode').value);
+  const words = $('maxWords').value || '4';
+  if (selectedFile && selectedFileValid) {
+    const durPart = selectedFileDurationSec ? ` · ${formatDuration(selectedFileDurationSec)}` : '';
+    box.textContent = `${langLabel} · ${scriptLabel} · ${words} words/cue${durPart}`;
+    if (note) note.textContent = `Ready to transcribe ${selectedFile.name}.`;
+  } else {
+    box.textContent = `${langLabel} · ${scriptLabel} · ${words} words/cue`;
+    if (note) note.textContent = 'Select a video or audio file to generate subtitles.';
+  }
+}
+
+function populateScriptSelect(selectEl, langValue, preferredValue = null) {
+  if (!selectEl) return;
+  const choices = getWritingStyleChoices(langValue);
+  const current = preferredValue || selectEl.value;
+  selectEl.innerHTML = '';
+  choices.forEach((opt) => {
+    const o = document.createElement('option');
+    o.value = opt.value;
+    o.textContent = opt.label;
+    selectEl.appendChild(o);
+  });
+
+  if (choices.some((c) => c.value === current)) {
+    selectEl.value = current;
+  } else if (uiPrefs.writingStyle === 'roman') {
+    const romanChoice = choices.find((c) => c.value.includes('roman') || c.value === 'hinglish');
+    selectEl.value = romanChoice ? romanChoice.value : choices[0].value;
+  } else if (uiPrefs.writingStyle === 'native') {
+    const nativeChoice = choices.find((c) => c.value === 'native' || c.value.endsWith('_native'));
+    selectEl.value = nativeChoice ? nativeChoice.value : choices[0].value;
+  } else {
+    const mixedChoice = choices.find((c) => c.value === 'preserve_mixed' || c.value === 'marathi_english' || c.value === 'hindi_english');
+    selectEl.value = mixedChoice ? mixedChoice.value : choices[0].value;
+  }
+
+  if (selectEl === $('scriptMode')) {
+    updateScriptModeHint();
+    updateCreateSummary();
+  }
+}
+
+function updateGenerateButtonState() {
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = !selectedFile || !selectedFileValid || (apiClient.isHostedOrigin && !apiClient.connected);
+  }
+}
+
+// ---------- Connection & Config Initialization ----------
 async function connectToLocalBackend({ userInitiated = false } = {}) {
   $('errorBox').classList.add('hidden');
-  apiClient.setConnectionState('connecting', 'Connecting to 127.0.0.1:8000…');
+  apiClient.setConnectionState('connecting');
   try {
     if (userInitiated && apiClient.isHostedOrigin) {
       const permState = await apiClient.checkLocalNetworkPermission();
       if (permState === 'denied') {
         throw new Error(
-          'Local Network Access is denied in Chrome. Open Chrome site permissions for this URL, allow Local network access, and try again.'
+          'Local Network Access permission is blocked in Chrome. Allow Local network access in site settings and click Connect again.'
         );
       }
     }
 
     const h = await apiClient.getJson('/api/health', { allowDisconnected: true });
     if (!h || h.status !== 'ok') {
-      throw new Error('Unexpected response from local backend health endpoint.');
+      throw new Error('Unexpected response from local backend health check.');
+    }
+    lastHealthSnapshot = h;
+    apiClient.setConnectionState('connected');
+
+    const cfg = await apiClient.getJson('/api/config');
+    if (cfg.language_script_options && typeof cfg.language_script_options === 'object') {
+      languageScriptOptions = { ...DEFAULT_SCRIPT_OPTIONS, ...cfg.language_script_options };
+      populateScriptSelect($('scriptMode'), $('language').value, $('scriptMode').value);
+    }
+    const s = cfg.settings || {};
+    backendDefaults = {
+      engine: s.engine || 'auto_route',
+      compute_type: s.compute_type || 'int8_float16',
+      beam_size: s.beam_size || 5,
+      vad_filter: typeof s.vad_filter === 'boolean' ? s.vad_filter : true,
+      enable_punctuation: typeof s.enable_punctuation === 'boolean' ? s.enable_punctuation : true,
+      enable_forced_alignment: typeof s.enable_forced_alignment === 'boolean' ? s.enable_forced_alignment : true,
+    };
+    if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) {
+      $('audioEnhancement').value = s.audio_enhancement;
     }
 
-    const gpu = h.gpu || {};
-    let statusLabel;
-    if (gpu.available) {
-      const freeMb = gpu.memory_free_mb ?? gpu.memory_total_mb;
-      const ortCuda = Array.isArray(h.ort_providers) && h.ort_providers.includes('CUDAExecutionProvider');
-      statusLabel = `${gpu.name} · ${freeMb}MB free${ortCuda ? ' · ORT+CT2 CUDA' : ''}`;
-      $('deviceBadge').textContent = ortCuda ? 'CUDA (CT2+ORT)' : 'CUDA (CT2)';
-    } else {
-      statusLabel = `${(h.device || 'cpu').toUpperCase()} mode`;
-      $('deviceBadge').textContent = 'CPU MODE';
-    }
-    apiClient.setConnectionState('connected', `Connected · ${statusLabel}`);
-
-    const data = await apiClient.getJson('/api/config');
-    const s = data.settings || {};
-    if (s.engine && $('engine').querySelector(`option[value="${s.engine}"]`)) $('engine').value = s.engine;
-    if (s.script_mode && $('scriptMode').querySelector(`option[value="${s.script_mode}"]`)) $('scriptMode').value = s.script_mode;
-    if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) $('audioEnhancement').value = s.audio_enhancement;
-    if (s.max_words_per_line) $('maxWords').value = String(s.max_words_per_line);
-    if (s.compute_type) $('computeType').value = s.compute_type;
-    if (s.beam_size) $('beamSize').value = String(s.beam_size);
-    if (typeof s.vad_filter === 'boolean') $('vadFilter').checked = s.vad_filter;
-    if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
-    if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
-    updateEngineNotice();
+    renderDiagnosticsHealthFallback();
 
     if (window.location.hash && window.location.hash.startsWith('#project=') && !currentProjectId) {
       await routeFromHash();
@@ -286,7 +497,8 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
       await loadProjects($('projectSearch').value);
     }
   } catch (err) {
-    apiClient.setConnectionState('disconnected', 'Disconnected');
+    apiClient.setConnectionState('disconnected');
+    recordDeveloperLog(`Connection failed: ${err.message}`);
     if ($('localConnectMessage') && apiClient.isHostedOrigin) {
       $('localConnectMessage').textContent = err.message;
     }
@@ -296,14 +508,257 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
   }
 }
 
-async function initConfig() {
+async function initApp() {
+  applyTheme(uiPrefs.theme);
+  $('prefTheme').value = uiPrefs.theme;
+  $('prefMaxWords').value = uiPrefs.maxWords;
+  $('prefWritingStyle').value = uiPrefs.writingStyle;
+  $('prefExportFormat').value = uiPrefs.exportFormat;
+  $('devModeToggle').checked = Boolean(uiPrefs.devMode);
+  $('devDiagnosticsSection').classList.toggle('hidden', !uiPrefs.devMode);
+  applyProjectsViewMode(uiPrefs.projectsView || 'list', false);
+
+  $('maxWords').value = uiPrefs.maxWords;
+  $('exportFormat').value = uiPrefs.exportFormat;
+  populateScriptSelect($('scriptMode'), $('language').value);
+
   if (apiClient.isHostedOrigin) {
-    apiClient.setConnectionState('disconnected', 'Disconnected · Local PC needed');
-    return;
+    apiClient.setConnectionState('disconnected');
+  } else {
+    await connectToLocalBackend({ userInitiated: false });
   }
-  await connectToLocalBackend({ userInitiated: false });
+  await routeFromHash();
 }
 
+// ---------- Responsive Sidebar Drawer ----------
+function openMobileDrawer() {
+  $('sidebar').classList.add('open');
+  $('sidebarBackdrop').classList.remove('hidden');
+  $('sidebarBackdrop').classList.add('open');
+}
+
+function closeMobileDrawer() {
+  $('sidebar').classList.remove('open');
+  $('sidebarBackdrop').classList.remove('open');
+  $('sidebarBackdrop').classList.add('hidden');
+}
+
+$('mobileMenuBtn').addEventListener('click', openMobileDrawer);
+$('drawerCloseBtn').addEventListener('click', closeMobileDrawer);
+$('sidebarBackdrop').addEventListener('click', closeMobileDrawer);
+
+// ---------- Navigation & Views ----------
+function closeOpenRowMenus() {
+  if (openRowMenuEl) {
+    openRowMenuEl.classList.add('hidden');
+    openRowMenuEl = null;
+  }
+}
+document.addEventListener('click', (e) => {
+  if (openRowMenuEl && !openRowMenuEl.parentElement.contains(e.target)) {
+    closeOpenRowMenus();
+  }
+});
+
+function setActiveNav(mode) {
+  closeMobileDrawer();
+  closeOpenRowMenus();
+  ['navNew', 'navProjects', 'navSettings'].forEach((id) => $(id).classList.remove('active'));
+  ['setupSection', 'progressPanel', 'projectsView', 'editorPanel', 'settingsView'].forEach((id) => $(id).classList.add('hidden'));
+
+  if (mode === 'projects') {
+    $('navProjects').classList.add('active');
+    $('projectsView').classList.remove('hidden');
+  } else if (mode === 'editor') {
+    $('editorPanel').classList.remove('hidden');
+    $('editorProjectTitleInput').value = currentProjectName || 'Untitled project';
+  } else if (mode === 'settings') {
+    $('navSettings').classList.add('active');
+    $('settingsView').classList.remove('hidden');
+  } else if (mode === 'progress') {
+    $('navNew').classList.add('active');
+    $('progressPanel').classList.remove('hidden');
+  } else {
+    $('navNew').classList.add('active');
+    $('setupSection').classList.remove('hidden');
+  }
+}
+
+async function navigateTo(mode, updateHash = true) {
+  await flushPendingSave();
+  $('errorBox').classList.add('hidden');
+  if (mode === 'projects') {
+    if (updateHash) history.replaceState(null, '', '#projects');
+    setActiveNav('projects');
+    await loadProjects($('projectSearch').value);
+  } else if (mode === 'settings') {
+    if (updateHash) history.replaceState(null, '', '#settings');
+    setActiveNav('settings');
+  } else if (mode === 'editor' && (currentProjectId || segments.length)) {
+    if (updateHash && currentProjectId) history.replaceState(null, '', `#project=${currentProjectId}`);
+    setActiveNav('editor');
+    drawTimeline();
+  } else {
+    if (updateHash) history.replaceState(null, '', '#workspace');
+    setActiveNav('new');
+  }
+}
+
+async function routeFromHash() {
+  const h = window.location.hash || '';
+  if (h === '#settings') {
+    await navigateTo('settings', false);
+    return;
+  }
+  if (apiClient.isHostedOrigin && !apiClient.connected) {
+    setActiveNav(h === '#projects' ? 'projects' : 'new');
+    return;
+  }
+  if (h.startsWith('#project=')) {
+    const pid = decodeURIComponent(h.slice('#project='.length));
+    if (pid) {
+      await openProject(pid, true, false);
+      return;
+    }
+  }
+  if (h === '#projects') {
+    await navigateTo('projects', false);
+    return;
+  }
+  setActiveNav('new');
+}
+
+window.addEventListener('hashchange', routeFromHash);
+
+$('navNew').addEventListener('click', (e) => { e.preventDefault(); navigateTo('new'); });
+$('navProjects').addEventListener('click', (e) => { e.preventDefault(); navigateTo('projects'); });
+$('navSettings').addEventListener('click', (e) => { e.preventDefault(); navigateTo('settings'); });
+$('projectsNewBtn').addEventListener('click', () => navigateTo('new'));
+$('emptyNewBtn').addEventListener('click', () => navigateTo('new'));
+$('backToProjectsBtn').addEventListener('click', () => navigateTo('projects'));
+
+// ---------- Upload Area (New Project) ----------
+function formatBytes(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 ** 3) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 ** 3)).toFixed(2)} GB`;
+}
+
+function getFileExtension(name) {
+  const idx = String(name || '').lastIndexOf('.');
+  return idx >= 0 ? String(name).slice(idx).toLowerCase() : '';
+}
+
+function probeSelectedFileDuration(file, isVideo) {
+  return new Promise((resolve) => {
+    try {
+      const objUrl = URL.createObjectURL(file);
+      const el = document.createElement(isVideo ? 'video' : 'audio');
+      el.preload = 'metadata';
+      const cleanup = (dur) => {
+        URL.revokeObjectURL(objUrl);
+        resolve(dur);
+      };
+      el.onloadedmetadata = () => cleanup(Number.isFinite(el.duration) ? el.duration : null);
+      el.onerror = () => cleanup(null);
+      el.src = objUrl;
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+function clearSelectedFile() {
+  selectedFile = null;
+  selectedFileValid = false;
+  selectedFileDurationSec = null;
+  $('fileInput').value = '';
+  $('fileLabel').textContent = '';
+  $('selectedFileMeta').textContent = '—';
+  $('dropzoneEmpty').classList.remove('hidden');
+  $('fileSelectedCard').classList.add('hidden');
+  updateCreateSummary();
+  updateGenerateButtonState();
+}
+
+async function setFile(file) {
+  if (!file) return;
+  const ext = getFileExtension(file.name);
+  if (!SUPPORTED_EXTS.has(ext)) {
+    clearSelectedFile();
+    showError(`Unsupported file format (${ext || 'unknown'}). Upload MP4, MOV, MKV, WEBM, AVI, MP3, WAV, M4A, AAC, FLAC, or OGG.`, false);
+    return;
+  }
+
+  $('errorBox').classList.add('hidden');
+  selectedFile = file;
+  selectedFileValid = true;
+  selectedFileDurationSec = null;
+  const isVideo = VIDEO_EXTS.has(ext);
+  $('fileLabel').textContent = file.name;
+  $('selectedFileMeta').textContent = formatBytes(file.size);
+  $('selectedMediaIcon').innerHTML = isVideo
+    ? '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+
+  $('dropzoneEmpty').classList.add('hidden');
+  $('fileSelectedCard').classList.remove('hidden');
+
+  if (!$('projectName').value.trim()) {
+    $('projectName').value = file.name.replace(/\.[^/.]+$/, '');
+  }
+  updateCreateSummary();
+  updateGenerateButtonState();
+
+  const dur = await probeSelectedFileDuration(file, isVideo);
+  if (selectedFile === file && dur !== null && dur > 0) {
+    selectedFileDurationSec = dur;
+    $('selectedFileMeta').textContent = `${formatBytes(file.size)} · ${formatDuration(dur)}`;
+    updateCreateSummary();
+  }
+}
+
+$('dropzone').addEventListener('click', (e) => {
+  if (e.target.closest('#replaceMediaBtn') || e.target.closest('#removeMediaBtn')) return;
+  if (!selectedFile) $('fileInput').click();
+});
+$('dropzone').addEventListener('keydown', (e) => {
+  if ((e.key === 'Enter' || e.key === ' ') && e.target === $('dropzone')) {
+    e.preventDefault();
+    $('fileInput').click();
+  }
+});
+$('fileInput').addEventListener('change', (e) => {
+  if (e.target.files && e.target.files[0]) setFile(e.target.files[0]);
+});
+$('replaceMediaBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  $('fileInput').click();
+});
+$('removeMediaBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  clearSelectedFile();
+});
+
+const dz = $('dropzone');
+['dragenter', 'dragover'].forEach((evt) => dz.addEventListener(evt, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
+['dragleave', 'drop'].forEach((evt) => dz.addEventListener(evt, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
+dz.addEventListener('drop', (e) => {
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]);
+});
+
+$('language').addEventListener('change', () => {
+  populateScriptSelect($('scriptMode'), $('language').value);
+});
+$('scriptMode').addEventListener('change', () => {
+  updateScriptModeHint();
+  updateCreateSummary();
+});
+$('maxWords').addEventListener('change', updateCreateSummary);
+
+// ---------- Auto-Save, Undo & Redo ----------
 function cloneSegments(list) {
   return JSON.parse(JSON.stringify(list || []));
 }
@@ -326,12 +781,22 @@ function updateUndoButtons() {
 function setSaveState(state, label) {
   const el = $('saveStatus');
   el.classList.remove('saving', 'error');
-  if (state === 'saving') el.classList.add('saving');
-  if (state === 'error') el.classList.add('error');
-  el.textContent = label;
+  if (state === 'saving') {
+    el.classList.add('saving');
+    el.querySelector('svg').innerHTML = '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>';
+  } else if (state === 'error') {
+    el.classList.add('error');
+    el.querySelector('svg').innerHTML = '<circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/>';
+  } else {
+    el.querySelector('svg').innerHTML = '<polyline points="20 6 9 17 4 12"/>';
+  }
+  $('saveStatusText').textContent = label;
 }
 
 function buildSavePayload() {
+  const effLang = ($('language').value && $('language').value !== 'auto')
+    ? $('language').value
+    : (currentProjectDetectedLanguage || currentProjectLanguage || $('language').value);
   return {
     segments: segments.map((s, idx) => ({
       index: idx + 1,
@@ -340,15 +805,15 @@ function buildSavePayload() {
       text: String(s.text ?? ''),
       ...(Array.isArray(s.words) ? { words: s.words } : {}),
     })),
-    requested_language: $('language').value,
-    language: ($('language').value && $('language').value !== 'auto') ? $('language').value : (currentProjectDetectedLanguage || $('language').value),
+    requested_language: currentProjectLanguage || $('language').value,
+    language: effLang,
     script_mode: $('liveScriptMode').value,
     source_candidate: $('liveCandidate').value,
     max_words_per_line: Number($('liveMaxWords').value) || 4,
     settings: {
       audio_enhancement: $('audioEnhancement').value,
-      enable_punctuation: $('enablePunctuation').checked,
-      enable_forced_alignment: $('enableForcedAlignment').checked,
+      enable_punctuation: backendDefaults.enable_punctuation,
+      enable_forced_alignment: backendDefaults.enable_forced_alignment,
     },
   };
 }
@@ -357,7 +822,7 @@ function scheduleAutoSave(delayMs = 600) {
   if (!currentProjectId) return;
   hasUnsavedChanges = true;
   latestSaveSeq += 1;
-  setSaveState('saving', 'Saving...');
+  setSaveState('saving', 'Saving…');
   if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
   saveDebounceTimer = setTimeout(() => {
     saveDebounceTimer = null;
@@ -370,12 +835,11 @@ async function performProjectSave() {
   const targetId = currentProjectId;
   const seq = latestSaveSeq;
   isSaving = true;
-  setSaveState('saving', 'Saving...');
+  setSaveState('saving', 'Saving…');
   try {
     const data = await apiClient.postJson(`/api/projects/${encodeURIComponent(targetId)}/save`, buildSavePayload());
-
     if (currentProjectId === targetId) {
-      $('compareFinalText').textContent = data.final_transcript_text || segments.map(s => s.text).join(' ').trim();
+      $('compareFinalText').textContent = data.final_transcript_text || segments.map((s) => s.text).join(' ').trim();
       if (seq === latestSaveSeq) {
         hasUnsavedChanges = false;
         setSaveState('saved', 'Saved');
@@ -388,7 +852,7 @@ async function performProjectSave() {
     if (currentProjectId === targetId) {
       hasUnsavedChanges = true;
       setSaveState('error', 'Save failed');
-      showError(`Auto-save failed: ${err.message}`, false);
+      showError(`Could not save changes: ${err.message}`, false);
     }
     return false;
   } finally {
@@ -422,100 +886,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') beaconSaveOnExit();
 });
 
-function releaseMediaHandles() {
-  ['videoPlayer', 'audioPlayer'].forEach((id) => {
-    const el = $(id);
-    try { el.pause(); } catch (_) {}
-    if (el.src) {
-      el.removeAttribute('src');
-      try { el.load(); } catch (_) {}
-    }
-    el.classList.add('hidden');
-  });
-  $('mediaPreviewWrap').classList.add('hidden');
-}
-
-function setActiveNav(mode) {
-  ['navNew', 'navProjects', 'navEditor'].forEach(id => $(id).classList.remove('active'));
-  $('projectsView').classList.add('hidden');
-  $('setupSection').classList.add('hidden');
-  $('progressPanel').classList.add('hidden');
-  $('editorPanel').classList.add('hidden');
-
-  if (mode === 'projects') {
-    $('navProjects').classList.add('active');
-    $('projectsView').classList.remove('hidden');
-    $('topEyebrow').textContent = 'PROJECT LIBRARY';
-    $('topTitle').textContent = 'Recent Projects';
-    $('topSubhead').textContent = 'Manage local subtitle projects stored on this device.';
-  } else if (mode === 'editor') {
-    $('navEditor').classList.add('active');
-    $('editorPanel').classList.remove('hidden');
-    $('topEyebrow').textContent = 'SUBTITLE PROJECT EDITOR';
-    $('topTitle').textContent = currentProjectName || 'Subtitle editor';
-    $('editorProjectTitle').textContent = currentProjectName || 'Subtitle editor & preview';
-    $('topSubhead').textContent = 'Word-level subtitle editing & timeline — changes auto-save to project storage.';
-  } else {
-    $('navNew').classList.add('active');
-    $('setupSection').classList.remove('hidden');
-    $('topEyebrow').textContent = 'LOCAL TRANSCRIPTION WORKSPACE';
-    $('topTitle').textContent = 'Generate subtitles';
-    $('topSubhead').textContent = 'Accuracy-first Marathi, Hindi, English, and Hinglish subtitles with acoustic alignment & syntactic phrasing.';
-  }
-}
-
-async function navigateTo(mode, updateHash = true) {
-  await flushPendingSave();
-  $('errorBox').classList.add('hidden');
-  if (mode === 'projects') {
-    if (updateHash) history.replaceState(null, '', '#projects');
-    setActiveNav('projects');
-    await loadProjects($('projectSearch').value);
-  } else if (mode === 'editor' && (currentProjectId || segments.length)) {
-    if (updateHash && currentProjectId) history.replaceState(null, '', `#project=${currentProjectId}`);
-    setActiveNav('editor');
-    drawTimeline();
-  } else {
-    if (updateHash) history.replaceState(null, '', '#workspace');
-    setActiveNav('new');
-  }
-}
-
-async function routeFromHash() {
-  const h = window.location.hash || '';
-  if (apiClient.isHostedOrigin && !apiClient.connected) {
-    setActiveNav(h === '#projects' ? 'projects' : 'new');
-    return;
-  }
-  if (h.startsWith('#project=')) {
-    const pid = decodeURIComponent(h.slice('#project='.length));
-    if (pid) {
-      await openProject(pid, true, false);
-      return;
-    }
-  }
-  if (h === '#projects') {
-    await navigateTo('projects', false);
-    return;
-  }
-  setActiveNav('new');
-}
-
-window.addEventListener('hashchange', routeFromHash);
-
-$('navNew').addEventListener('click', (e) => { e.preventDefault(); navigateTo('new'); });
-$('navProjects').addEventListener('click', (e) => { e.preventDefault(); navigateTo('projects'); });
-$('navEditor').addEventListener('click', (e) => { e.preventDefault(); navigateTo('editor'); });
-$('projectsNewBtn').addEventListener('click', () => navigateTo('new'));
-$('emptyNewBtn').addEventListener('click', () => navigateTo('new'));
-$('backToProjectsBtn').addEventListener('click', () => navigateTo('projects'));
-
-let searchTimer = null;
-$('projectSearch').addEventListener('input', () => {
-  if (searchTimer) clearTimeout(searchTimer);
-  searchTimer = setTimeout(() => loadProjects($('projectSearch').value), 180);
-});
-
+// ---------- Recent Projects ----------
 function formatIsoDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -531,15 +902,67 @@ function formatDuration(sec) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function getSortedFilteredProjects(projects, query) {
+  const q = String(query || '').trim().toLowerCase();
+  const filtered = q
+    ? projects.filter((p) => {
+        const hay = [
+          p.name,
+          p.original_filename,
+          formatLanguageLabel(p.requested_language || p.language),
+          formatScriptModeLabel(p.script_mode),
+        ].join(' ').toLowerCase();
+        return hay.includes(q);
+      })
+    : [...projects];
+
+  const sortMode = $('projectSort') ? $('projectSort').value : 'updated_desc';
+  filtered.sort((a, b) => {
+    if (sortMode === 'name_asc') {
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    }
+    if (sortMode === 'duration_desc') {
+      return Number(b.duration || 0) - Number(a.duration || 0);
+    }
+    const ta = new Date(a.updated_at || a.last_opened_at || 0).getTime();
+    const tb = new Date(b.updated_at || b.last_opened_at || 0).getTime();
+    return sortMode === 'updated_asc' ? ta - tb : tb - ta;
+  });
+  return filtered;
+}
+
+function applyProjectsViewMode(mode, persist = true) {
+  const clean = mode === 'grid' ? 'grid' : 'list';
+  if (persist) saveUiPrefs({ projectsView: clean });
+  if ($('viewListBtn')) {
+    $('viewListBtn').classList.toggle('active', clean === 'list');
+    $('viewListBtn').setAttribute('aria-pressed', clean === 'list' ? 'true' : 'false');
+  }
+  if ($('viewGridBtn')) {
+    $('viewGridBtn').classList.toggle('active', clean === 'grid');
+    $('viewGridBtn').setAttribute('aria-pressed', clean === 'grid' ? 'true' : 'false');
+  }
+  renderProjectsTable(allProjectsCache, $('projectSearch').value, []);
+}
+
+$('viewListBtn').addEventListener('click', () => applyProjectsViewMode('list'));
+$('viewGridBtn').addEventListener('click', () => applyProjectsViewMode('grid'));
+$('projectSort').addEventListener('change', () => renderProjectsTable(allProjectsCache, $('projectSearch').value, []));
+
+let searchTimer = null;
+$('projectSearch').addEventListener('input', () => {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => renderProjectsTable(allProjectsCache, $('projectSearch').value, []), 120);
+});
+
 async function loadProjects(query = '') {
   if (apiClient.isHostedOrigin && !apiClient.connected) {
     allProjectsCache = [];
-    renderProjectsTable([], query.trim(), [{ folder: 'Connection', issue: 'Click "Connect to this computer" to load projects from http://127.0.0.1:8000' }]);
+    renderProjectsTable([], query.trim(), [{ folder: 'Connection', issue: 'Connect to this computer to view saved local projects.' }]);
     return;
   }
   try {
-    const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
-    const data = await apiClient.getJson(`/api/projects${qs}`);
+    const data = await apiClient.getJson('/api/projects');
     allProjectsCache = data.projects || [];
     renderProjectsTable(allProjectsCache, query.trim(), data.warnings || []);
   } catch (err) {
@@ -547,10 +970,117 @@ async function loadProjects(query = '') {
   }
 }
 
+function createMediaIconBox(isVid) {
+  const box = document.createElement('span');
+  box.className = 'proj-media-icon';
+  box.innerHTML = isVid
+    ? '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+  return box;
+}
+
+function buildMediaThumb(p) {
+  const wrap = document.createElement('div');
+  wrap.className = 'proj-cell';
+
+  if (p.is_video && !p.media_missing && !p.folder_missing) {
+    const img = document.createElement('img');
+    img.className = 'proj-thumb';
+    img.alt = '';
+    img.loading = 'lazy';
+    img.src = apiClient.url(`/api/projects/${encodeURIComponent(p.id)}/thumbnail`);
+    img.onerror = () => img.replaceWith(createMediaIconBox(true));
+    wrap.appendChild(img);
+  } else {
+    wrap.appendChild(createMediaIconBox(Boolean(p.is_video)));
+  }
+
+  const textWrap = document.createElement('div');
+  const nameEl = document.createElement('span');
+  nameEl.className = 'proj-name';
+  nameEl.textContent = p.name;
+  const subEl = document.createElement('span');
+  subEl.className = 'proj-sub';
+  subEl.textContent = `${p.cue_count || 0} cues`;
+  textWrap.appendChild(nameEl);
+  textWrap.appendChild(subEl);
+  wrap.appendChild(textWrap);
+  return wrap;
+}
+
+function buildProjectActionControls(p) {
+  const actWrap = document.createElement('div');
+  actWrap.className = 'proj-actions';
+
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button';
+  openBtn.className = 'btn secondary small';
+  openBtn.textContent = 'Open';
+  openBtn.addEventListener('click', () => openProject(p.id, true, true));
+
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'icon-btn';
+  moreBtn.title = 'Project actions';
+  moreBtn.setAttribute('aria-label', `Actions for ${p.name}`);
+  moreBtn.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="12" cy="5" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="12" cy="19" r="1.6"/></svg>';
+
+  const menu = document.createElement('div');
+  menu.className = 'menu-popover hidden';
+  menu.setAttribute('role', 'menu');
+
+  const mOpen = document.createElement('button');
+  mOpen.type = 'button';
+  mOpen.className = 'menu-item';
+  mOpen.textContent = 'Open / Edit';
+  mOpen.addEventListener('click', () => { closeOpenRowMenus(); openProject(p.id, true, true); });
+
+  const mRen = document.createElement('button');
+  mRen.type = 'button';
+  mRen.className = 'menu-item';
+  mRen.textContent = 'Rename';
+  mRen.addEventListener('click', () => { closeOpenRowMenus(); openRenameDialog(p.id, p.name); });
+
+  const mDel = document.createElement('button');
+  mDel.type = 'button';
+  mDel.className = 'menu-item danger';
+  mDel.textContent = 'Delete';
+  mDel.addEventListener('click', () => { closeOpenRowMenus(); openDeleteDialog(p.id, p.name); });
+
+  menu.appendChild(mOpen);
+  menu.appendChild(mRen);
+  menu.appendChild(mDel);
+
+  moreBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const wasOpen = !menu.classList.contains('hidden');
+    closeOpenRowMenus();
+    if (!wasOpen) {
+      menu.classList.remove('hidden');
+      openRowMenuEl = menu;
+    }
+  });
+
+  actWrap.appendChild(openBtn);
+  actWrap.appendChild(moreBtn);
+  actWrap.appendChild(menu);
+  return actWrap;
+}
+
+function getProjectStatusLabel(p) {
+  if (p.folder_missing) return { label: 'Missing folder', warn: true };
+  if (p.media_missing) return { label: 'Missing media', warn: true };
+  if (p.metadata_corrupted) return { label: 'Needs check', warn: true };
+  if (p.status === 'saved' || p.status === 'completed') return { label: 'Saved', warn: false };
+  if (p.status === 'error') return { label: 'Needs retry', warn: true };
+  if (p.status === 'cancelled') return { label: 'Cancelled', warn: true };
+  return { label: p.status || 'Saved', warn: false };
+}
+
 function renderProjectsTable(projects, query, warnings) {
   const warnEl = $('projectsWarning');
   if (warnings && warnings.length) {
-    warnEl.textContent = warnings.map(w => `${w.folder}: ${w.issue}`).join(' · ');
+    warnEl.textContent = warnings.map((w) => `${w.folder}: ${w.issue}`).join(' · ');
     warnEl.classList.remove('hidden');
   } else {
     warnEl.classList.add('hidden');
@@ -558,17 +1088,22 @@ function renderProjectsTable(projects, query, warnings) {
 
   const emptyEl = $('projectsEmpty');
   const wrapEl = $('projectsTableWrap');
+  const gridEl = $('projectsGridWrap');
   const body = $('projectsBody');
   body.innerHTML = '';
+  gridEl.innerHTML = '';
 
-  if (!projects.length) {
+  const list = getSortedFilteredProjects(projects, query);
+
+  if (!list.length) {
     wrapEl.classList.add('hidden');
+    gridEl.classList.add('hidden');
     emptyEl.classList.remove('hidden');
     const titleEl = emptyEl.querySelector('strong');
     const descEl = emptyEl.querySelector('p');
-    if (query) {
+    if (String(query || '').trim()) {
       titleEl.textContent = 'No matching projects';
-      descEl.textContent = `No saved projects matched "${query}".`;
+      descEl.textContent = `No projects matched "${query.trim()}".`;
     } else {
       titleEl.textContent = 'No projects yet';
       descEl.textContent = 'Create your first subtitle project to get started.';
@@ -577,198 +1112,131 @@ function renderProjectsTable(projects, query, warnings) {
   }
 
   emptyEl.classList.add('hidden');
-  wrapEl.classList.remove('hidden');
+  const isGrid = uiPrefs.projectsView === 'grid';
+  wrapEl.classList.toggle('hidden', isGrid);
+  gridEl.classList.toggle('hidden', !isGrid);
 
-  projects.forEach(p => {
-    const tr = document.createElement('tr');
+  list.forEach((p) => {
+    const langDisplay = formatLanguageLabel(
+      p.requested_language && p.requested_language !== 'auto'
+        ? p.requested_language
+        : (p.language || p.requested_language)
+    );
+    const formatDisplay = formatScriptModeLabel(p.script_mode);
+    const statusInfo = getProjectStatusLabel(p);
 
-    const tdName = document.createElement('td');
-    const nameEl = document.createElement('span');
-    nameEl.className = 'proj-name';
-    nameEl.textContent = p.name;
-    const subEl = document.createElement('span');
-    subEl.className = 'proj-sub';
-    subEl.textContent = `Created ${formatIsoDate(p.created_at)} · Opened ${formatIsoDate(p.last_opened_at)}`;
-    tdName.appendChild(nameEl);
-    tdName.appendChild(subEl);
-    tr.appendChild(tdName);
+    if (!isGrid) {
+      const tr = document.createElement('tr');
 
-    const tdFile = document.createElement('td');
-    tdFile.textContent = p.original_filename || '—';
-    tr.appendChild(tdFile);
+      const tdName = document.createElement('td');
+      tdName.appendChild(buildMediaThumb(p));
+      tr.appendChild(tdName);
 
-    const tdLang = document.createElement('td');
-    tdLang.textContent = (p.language || p.requested_language || 'auto').toUpperCase();
-    tr.appendChild(tdLang);
+      const tdFile = document.createElement('td');
+      tdFile.textContent = p.original_filename || '—';
+      tr.appendChild(tdFile);
 
-    const tdDur = document.createElement('td');
-    tdDur.textContent = formatDuration(p.duration);
-    tr.appendChild(tdDur);
+      const tdLang = document.createElement('td');
+      tdLang.textContent = langDisplay;
+      tr.appendChild(tdLang);
 
-    const tdStatus = document.createElement('td');
-    const st = document.createElement('span');
-    const hasWarn = p.folder_missing || p.media_missing || p.metadata_corrupted;
-    st.className = `status-tag${hasWarn ? ' warn' : ''}`;
-    st.textContent = p.folder_missing
-      ? 'missing folder'
-      : (p.media_missing ? 'missing media' : (p.metadata_corrupted ? 'corrupted meta' : p.status));
-    tdStatus.appendChild(st);
-    tr.appendChild(tdStatus);
+      const tdFmt = document.createElement('td');
+      const fmtPill = document.createElement('span');
+      fmtPill.className = 'format-pill';
+      fmtPill.textContent = formatDisplay;
+      tdFmt.appendChild(fmtPill);
+      tr.appendChild(tdFmt);
 
-    const tdMod = document.createElement('td');
-    tdMod.textContent = formatIsoDate(p.updated_at);
-    tr.appendChild(tdMod);
+      const tdDur = document.createElement('td');
+      tdDur.textContent = formatDuration(p.duration);
+      tr.appendChild(tdDur);
 
-    const tdAct = document.createElement('td');
-    const actWrap = document.createElement('div');
-    actWrap.className = 'row-actions';
+      const tdMod = document.createElement('td');
+      tdMod.textContent = formatIsoDate(p.updated_at);
+      tr.appendChild(tdMod);
 
-    const openBtn = document.createElement('button');
-    openBtn.type = 'button';
-    openBtn.className = 'secondary small';
-    openBtn.textContent = 'Open / Edit';
-    openBtn.addEventListener('click', () => openProject(p.id, true, true));
+      const tdStatus = document.createElement('td');
+      const st = document.createElement('span');
+      st.className = `status-tag${statusInfo.warn ? ' warn' : ''}`;
+      st.textContent = statusInfo.label;
+      tdStatus.appendChild(st);
+      tr.appendChild(tdStatus);
 
-    const renBtn = document.createElement('button');
-    renBtn.type = 'button';
-    renBtn.className = 'secondary small';
-    renBtn.textContent = 'Rename';
-    renBtn.addEventListener('click', () => openRenameDialog(p.id, p.name));
+      const tdAct = document.createElement('td');
+      tdAct.className = 'col-actions';
+      tdAct.appendChild(buildProjectActionControls(p));
+      tr.appendChild(tdAct);
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'danger small';
-    delBtn.textContent = 'Delete';
-    delBtn.addEventListener('click', () => openDeleteDialog(p.id, p.name));
+      body.appendChild(tr);
+    } else {
+      const card = document.createElement('article');
+      card.className = 'proj-card';
 
-    actWrap.appendChild(openBtn);
-    actWrap.appendChild(renBtn);
-    actWrap.appendChild(delBtn);
-    tdAct.appendChild(actWrap);
-    tr.appendChild(tdAct);
-
-    body.appendChild(tr);
-  });
-}
-
-async function loadWaveform(projectId) {
-  waveformPeaks = [];
-  if (!projectId) return;
-  try {
-    const data = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}/waveform?buckets=260`);
-    waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
-    if (data.duration) currentDurationSec = Number(data.duration);
-    drawTimeline();
-  } catch (_) {}
-}
-
-async function openProject(projectId, touch = true, updateHash = true) {
-  await flushPendingSave();
-  $('errorBox').classList.add('hidden');
-  try {
-    const proj = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}?touch=${touch ? 'true' : 'false'}`);
-
-    currentProjectId = proj.id;
-    currentProjectName = proj.name;
-    currentProjectDetectedLanguage = proj.language || '';
-    currentDurationSec = Number(proj.duration || 0);
-    currentJob = proj.last_job_id || null;
-    hasUnsavedChanges = false;
-    latestSaveSeq = 0;
-    undoStack = [];
-    redoStack = [];
-    selectedWordLoc = null;
-    updateUndoButtons();
-    $('wordInspector').classList.add('hidden');
-
-    if (updateHash) history.replaceState(null, '', `#project=${proj.id}`);
-
-    if (proj.status === 'processing' || proj.status === 'queued') {
-      setActiveNav('new');
-      $('progressPanel').classList.remove('hidden');
-      if (currentJob) {
-        if (pollHandle) clearInterval(pollHandle);
-        pollHandle = setInterval(checkJob, 900);
-        checkJob();
+      const mediaBox = document.createElement('div');
+      mediaBox.className = 'proj-card-media';
+      if (p.is_video && !p.media_missing && !p.folder_missing) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = apiClient.url(`/api/projects/${encodeURIComponent(p.id)}/thumbnail`);
+        img.onerror = () => img.replaceWith(createMediaIconBox(true));
+        mediaBox.appendChild(img);
+      } else {
+        mediaBox.innerHTML = p.is_video
+          ? '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>'
+          : '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
       }
-      return;
-    }
+      const durBadge = document.createElement('span');
+      durBadge.className = 'proj-card-dur';
+      durBadge.textContent = formatDuration(p.duration);
+      mediaBox.appendChild(durBadge);
+      card.appendChild(mediaBox);
 
-    $('progressPanel').classList.add('hidden');
-    segments = Array.isArray(proj.segments) ? proj.segments : [];
-    ensureCueWords();
-    const orig = proj.original_transcript || {};
+      const cardBody = document.createElement('div');
+      cardBody.className = 'proj-card-body';
 
-    if (proj.requested_language && $('language').querySelector(`option[value="${proj.requested_language}"]`)) {
-      $('language').value = proj.requested_language;
-    } else if (proj.language && $('language').querySelector(`option[value="${proj.language}"]`)) {
-      $('language').value = proj.language;
-    }
+      const title = document.createElement('div');
+      title.className = 'proj-card-title';
+      title.textContent = p.name;
 
-    const s = proj.settings || {};
-    if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) {
-      $('audioEnhancement').value = s.audio_enhancement;
-    }
-    if (typeof s.enable_punctuation === 'boolean') $('enablePunctuation').checked = s.enable_punctuation;
-    if (typeof s.enable_forced_alignment === 'boolean') $('enableForcedAlignment').checked = s.enable_forced_alignment;
+      const fname = document.createElement('div');
+      fname.className = 'proj-card-file';
+      fname.textContent = p.original_filename || '—';
 
-    const cand = proj.source_candidate || orig.source_candidate || 'merged';
-    if ($('liveCandidate').querySelector(`option[value="${cand}"]`)) $('liveCandidate').value = cand;
-    const sm = proj.script_mode || orig.script_mode || 'marathi_native';
-    const mappedSm = sm === 'roman_hinglish' ? 'hinglish' : sm;
-    if ($('liveScriptMode').querySelector(`option[value="${mappedSm}"]`)) $('liveScriptMode').value = mappedSm;
-    $('liveMaxWords').value = String(proj.max_words_per_line || orig.max_words_per_line || 4);
+      const meta = document.createElement('div');
+      meta.className = 'proj-card-meta';
+      const lPill = document.createElement('span');
+      lPill.className = 'format-pill';
+      lPill.textContent = langDisplay;
+      const fPill = document.createElement('span');
+      fPill.className = 'format-pill';
+      fPill.textContent = formatDisplay;
+      const st = document.createElement('span');
+      st.className = `status-tag${statusInfo.warn ? ' warn' : ''}`;
+      st.textContent = statusInfo.label;
+      meta.appendChild(lPill);
+      meta.appendChild(fPill);
+      meta.appendChild(st);
 
-    const langLabel = (proj.language || proj.requested_language || 'unknown').toUpperCase();
-    $('resultMeta').textContent = `${proj.original_filename} · ${langLabel} · ${formatDuration(proj.duration)} · ${segments.length} cues`;
+      const foot = document.createElement('div');
+      foot.className = 'proj-card-foot';
+      const dt = document.createElement('span');
+      dt.className = 'proj-card-date';
+      dt.textContent = formatIsoDate(p.updated_at);
+      foot.appendChild(dt);
+      foot.appendChild(buildProjectActionControls(p));
 
-    const warnBanner = $('projectWarningBanner');
-    if (proj.warnings && proj.warnings.length) {
-      warnBanner.textContent = proj.warnings.join(' ');
-      warnBanner.classList.remove('hidden');
-    } else {
-      warnBanner.classList.add('hidden');
-    }
-
-    renderSegments();
-    renderComparison({
-      ...orig,
-      script_text: proj.final_transcript_text || orig.script_text,
-    });
-    renderDiagnostics(orig);
-
-    if (!proj.media_missing && !proj.folder_missing) {
-      setupMediaPlayer({ id: proj.id, is_video: proj.is_video, mediaUrl: `/api/projects/${proj.id}/media` });
-      loadWaveform(proj.id);
-    } else {
-      releaseMediaHandles();
-    }
-
-    setSaveState('saved', 'Saved');
-    setActiveNav('editor');
-  } catch (err) {
-    showError(err.message, false);
-    await navigateTo('projects', true);
-  }
-}
-
-function ensureCueWords() {
-  segments.forEach((seg) => {
-    if (!Array.isArray(seg.words) || !seg.words.length) {
-      const toks = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
-      const s = Number(seg.start) || 0;
-      const e = Math.max(s + 0.05, Number(seg.end) || (s + 0.5));
-      seg.words = toks.map((t) => ({
-        start: s,
-        end: e,
-        text: t,
-        source: 'segment_unaligned',
-        is_estimated: true,
-      }));
+      cardBody.appendChild(title);
+      cardBody.appendChild(fname);
+      cardBody.appendChild(meta);
+      cardBody.appendChild(foot);
+      card.appendChild(cardBody);
+      gridEl.appendChild(card);
     }
   });
 }
 
+// ---------- Rename & Delete Modals ----------
 function openRenameDialog(projectId, currentName) {
   pendingRenameId = projectId;
   $('renameInput').value = currentName || '';
@@ -781,20 +1249,47 @@ $('renameCancelBtn').addEventListener('click', () => {
   $('renameModal').classList.add('hidden');
 });
 
+async function commitProjectRename(targetId, newName) {
+  const data = await apiClient.patchJson(`/api/projects/${encodeURIComponent(targetId)}`, { name: newName });
+  if (currentProjectId === targetId) {
+    currentProjectName = data.name;
+    $('editorProjectTitleInput').value = data.name;
+  }
+  return data;
+}
+
 $('renameConfirmBtn').addEventListener('click', async () => {
   const newName = $('renameInput').value.trim();
   if (!pendingRenameId || !newName) return;
   try {
-    const data = await apiClient.patchJson(`/api/projects/${encodeURIComponent(pendingRenameId)}`, { name: newName });
-    if (currentProjectId === pendingRenameId) {
-      currentProjectName = data.name;
-      $('editorProjectTitle').textContent = data.name;
-      if (!$('editorPanel').classList.contains('hidden')) $('topTitle').textContent = data.name;
-    }
+    await commitProjectRename(pendingRenameId, newName);
     pendingRenameId = null;
     $('renameModal').classList.add('hidden');
     await loadProjects($('projectSearch').value);
   } catch (err) {
+    showError(err.message, false);
+  }
+});
+
+$('editorProjectTitleInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    $('editorProjectTitleInput').blur();
+  }
+});
+
+$('editorProjectTitleInput').addEventListener('blur', async () => {
+  if (!currentProjectId) return;
+  const nextName = $('editorProjectTitleInput').value.trim();
+  if (!nextName) {
+    $('editorProjectTitleInput').value = currentProjectName;
+    return;
+  }
+  if (nextName === currentProjectName) return;
+  try {
+    await commitProjectRename(currentProjectId, nextName);
+  } catch (err) {
+    $('editorProjectTitleInput').value = currentProjectName;
     showError(err.message, false);
   }
 });
@@ -838,69 +1333,206 @@ $('deleteConfirmBtn').addEventListener('click', async () => {
   }
 });
 
-function updateEngineNotice() {
-  const eng = $('engine').value;
-  $('engineNotice').textContent = ENGINE_NOTES[eng] || '';
-  if (eng === 'auto_route') {
-    $('engineHint').textContent = 'Language-Routed ASR · Acoustic Forced Alignment · Syntactic Cues';
-  } else if (eng === 'compare') {
-    $('engineHint').textContent = 'Dual-Model Comparison · Independent Raw Transcripts · Disagreement Flags';
-  } else if (eng === 'indic_conformer') {
-    $('engineHint').textContent = 'AI4Bharat IndicConformer ONNX · CTC Frames · Marathi / Hindi';
-  } else if (eng === 'hinglish_apex') {
-    $('engineHint').textContent = 'Oriserve Hinglish-Apex (CT2 Turbo) · Conversational Hinglish';
-  } else if (eng === 'hinglish_ct2') {
-    $('engineHint').textContent = 'Whisper-Hindi2Hinglish-Swift (CT2 Legacy)';
-  } else {
-    $('engineHint').textContent = `Whisper Large-v3 · ${$('computeType').value} · Beam ${$('beamSize').value}`;
-  }
+// ---------- Open Existing Project ----------
+function releaseMediaHandles() {
+  ['videoPlayer', 'audioPlayer'].forEach((id) => {
+    const el = $(id);
+    try { el.pause(); } catch (_) { }
+    if (el.src) {
+      el.removeAttribute('src');
+      try { el.load(); } catch (_) { }
+    }
+    el.classList.add('hidden');
+  });
+  $('audioPlaceholder').classList.add('hidden');
+  $('mediaPreviewWrap').classList.remove('is-audio');
 }
-['engine', 'computeType', 'beamSize'].forEach(id => $(id).addEventListener('change', updateEngineNotice));
 
-$('fileInput').addEventListener('change', e => setFile(e.target.files[0]));
-function setFile(file) {
-  if (!file) return;
-  selectedFile = file;
-  $('fileLabel').textContent = file.name;
-  if (!$('projectName').value.trim()) {
-    $('projectName').value = file.name.replace(/\.[^/.]+$/, '');
-  }
-  updateGenerateButtonState();
+async function loadWaveform(projectId) {
+  waveformPeaks = [];
+  if (!projectId) return;
+  try {
+    const data = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}/waveform?buckets=260`);
+    waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
+    if (data.duration) currentDurationSec = Number(data.duration);
+    drawTimeline();
+  } catch (_) {}
+}
+
+async function openProject(projectId, touch = true, updateHash = true) {
+  await flushPendingSave();
   $('errorBox').classList.add('hidden');
+  try {
+    const proj = await apiClient.getJson(`/api/projects/${encodeURIComponent(projectId)}?touch=${touch ? 'true' : 'false'}`);
+    currentProjectId = proj.id;
+    currentProjectName = proj.name;
+    currentProjectLanguage = proj.requested_language || proj.language || 'auto';
+    currentProjectDetectedLanguage = proj.language || '';
+    currentDurationSec = Number(proj.duration || 0);
+    currentJob = proj.last_job_id || null;
+    hasUnsavedChanges = false;
+    latestSaveSeq = 0;
+    undoStack = [];
+    redoStack = [];
+    selectedWordLoc = null;
+    lastActiveCueIdx = -1;
+    updateUndoButtons();
+    $('wordInspector').classList.add('hidden');
+
+    if (updateHash) history.replaceState(null, '', `#project=${proj.id}`);
+
+    if (proj.status === 'processing' || proj.status === 'queued') {
+      $('progressFilename').textContent = proj.original_filename || proj.name || '—';
+      $('progressDuration').textContent = formatDuration(proj.duration);
+      $('cancelJobBtn').disabled = false;
+      setActiveNav('progress');
+      if (currentJob) {
+        if (pollHandle) clearInterval(pollHandle);
+        pollHandle = setInterval(checkJob, 900);
+        checkJob();
+      } else {
+        setProgress(15, 'Preparing subtitles', 'Processing your media file…');
+      }
+      return;
+    }
+
+    const pSettings = proj.settings || {};
+    const orig = proj.original_transcript || {};
+    const reqLang = proj.requested_language && proj.requested_language !== 'auto'
+      ? proj.requested_language
+      : (proj.language || 'auto');
+    const scriptMode = proj.script_mode || orig.script_mode || 'marathi_native';
+    const maxWords = String(proj.max_words_per_line || orig.max_words_per_line || 4);
+    const candidate = proj.source_candidate || orig.source_candidate || 'merged';
+
+    populateScriptSelect($('liveScriptMode'), reqLang, scriptMode);
+    $('liveMaxWords').value = maxWords;
+    if ($('liveCandidate').querySelector(`option[value="${candidate}"]`)) $('liveCandidate').value = candidate;
+    if (pSettings.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${pSettings.audio_enhancement}"]`)) {
+      $('audioEnhancement').value = pSettings.audio_enhancement;
+    }
+
+    const warnBanner = $('projectWarningBanner');
+    if (proj.warnings && proj.warnings.length) {
+      warnBanner.textContent = proj.warnings.join(' ');
+      warnBanner.classList.remove('hidden');
+    } else {
+      warnBanner.classList.add('hidden');
+    }
+
+    if (proj.status === 'error' && !(proj.segments && proj.segments.length)) {
+      showError(proj.error_message || 'Previous subtitle generation failed for this project.', false);
+    }
+
+    segments = proj.segments || [];
+    ensureCueWords();
+    refreshFindMatches();
+    renderSegments();
+    renderComparison({
+      ...orig,
+      script_text: proj.final_transcript_text || orig.script_text,
+    });
+    renderDiagnostics(orig);
+
+    if (!proj.media_missing && !proj.folder_missing) {
+      setupMediaPlayer({ id: proj.id, is_video: proj.is_video, mediaUrl: `/api/projects/${proj.id}/media` });
+      loadWaveform(proj.id);
+    } else {
+      releaseMediaHandles();
+    }
+
+    setSaveState('saved', 'Saved');
+    setActiveNav('editor');
+    drawTimeline();
+  } catch (err) {
+    showError(err.message, false);
+    if (!$('projectsView').classList.contains('hidden')) return;
+    await navigateTo('projects', true);
+  }
 }
 
-const dz = $('dropzone');
-['dragenter', 'dragover'].forEach(evt => dz.addEventListener(evt, e => { e.preventDefault(); dz.classList.add('drag'); }));
-['dragleave', 'drop'].forEach(evt => dz.addEventListener(evt, e => { e.preventDefault(); dz.classList.remove('drag'); }));
-dz.addEventListener('drop', e => setFile(e.dataTransfer.files[0]));
+function ensureCueWords() {
+  segments.forEach((seg) => {
+    if (!Array.isArray(seg.words) || !seg.words.length) {
+      const toks = String(seg.text || '').trim().split(/\s+/).filter(Boolean);
+      const s = Number(seg.start) || 0;
+      const e = Math.max(s + 0.05, Number(seg.end) || (s + 0.5));
+      seg.words = toks.map((t) => ({
+        start: s,
+        end: e,
+        text: t,
+        source: 'user_edited',
+        is_estimated: true,
+      }));
+    }
+  });
+}
+
+// ---------- Transcription Job Submission & Clean Processing Screen ----------
+function formatFriendlyProgressMessage(rawMsg, pct) {
+  const m = String(rawMsg || '').toLowerCase();
+  if (m.includes('extract') || m.includes('upload') || m.includes('queued') || pct < 12) return 'Preparing audio…';
+  if (m.includes('detect')) return 'Detecting spoken language…';
+  if (m.includes('align') || m.includes('forced')) return 'Syncing word timings…';
+  if (m.includes('punctuat') || m.includes('syntactic') || m.includes('segment') || pct >= 85) return 'Formatting subtitle cues…';
+  if (pct >= 98) return 'Finalizing subtitles…';
+  return 'Transcribing speech…';
+}
+
+function setProgress(value, title, message) {
+  const pct = Math.max(0, Math.min(100, Number(value) || 0));
+  $('progressBar').style.width = `${pct}%`;
+  $('progressPercent').textContent = `${pct}%`;
+  $('progressTitle').textContent = title;
+  $('progressMessage').textContent = message;
+}
+
+$('cancelJobBtn').addEventListener('click', async () => {
+  if (!currentJob) {
+    setActiveNav('new');
+    updateGenerateButtonState();
+    return;
+  }
+  $('cancelJobBtn').disabled = true;
+  if (pollHandle) { clearInterval(pollHandle); pollHandle = null; }
+  try {
+    await apiClient.postJson(`/api/jobs/${encodeURIComponent(currentJob)}/cancel`, {});
+  } catch (_) {}
+  currentJob = null;
+  history.replaceState(null, '', '#workspace');
+  setActiveNav('new');
+  updateGenerateButtonState();
+});
 
 $('generateBtn').addEventListener('click', async () => {
-  if (!selectedFile) return;
+  if (!selectedFile || !selectedFileValid) return;
   if (apiClient.isHostedOrigin && !apiClient.connected) {
-    showError('Connect to your local Windows computer (http://127.0.0.1:8000) before transcribing media.', false);
+    showError('Connect to this computer before generating subtitles.', false);
     return;
   }
   await flushPendingSave();
   $('generateBtn').disabled = true;
   $('errorBox').classList.add('hidden');
-  $('editorPanel').classList.add('hidden');
-  $('progressPanel').classList.remove('hidden');
-  setProgress(2, 'Uploading file', 'Creating project folder and copying media…');
+  $('progressFilename').textContent = selectedFile.name;
+  $('progressDuration').textContent = selectedFileDurationSec ? formatDuration(selectedFileDurationSec) : 'Measuring…';
+  $('cancelJobBtn').disabled = false;
+  setActiveNav('progress');
+  setProgress(2, 'Creating project', 'Preparing media file…');
 
   const form = new FormData();
   form.append('file', selectedFile);
   form.append('project_name', $('projectName').value.trim());
   form.append('language', $('language').value);
-  form.append('engine', $('engine').value);
-  form.append('compare_models', $('engine').value === 'compare' ? 'true' : 'false');
+  form.append('engine', backendDefaults.engine);
+  form.append('compare_models', backendDefaults.engine === 'compare' ? 'true' : 'false');
   form.append('script_mode', $('scriptMode').value);
   form.append('audio_enhancement', $('audioEnhancement').value);
   form.append('max_words_per_line', $('maxWords').value);
-  form.append('compute_type', $('computeType').value);
-  form.append('beam_size', $('beamSize').value);
-  form.append('vad_filter', $('vadFilter').checked ? 'true' : 'false');
-  form.append('enable_punctuation', $('enablePunctuation').checked ? 'true' : 'false');
-  form.append('enable_forced_alignment', $('enableForcedAlignment').checked ? 'true' : 'false');
+  form.append('compute_type', backendDefaults.compute_type);
+  form.append('beam_size', String(backendDefaults.beam_size));
+  form.append('vad_filter', backendDefaults.vad_filter ? 'true' : 'false');
+  form.append('enable_punctuation', backendDefaults.enable_punctuation ? 'true' : 'false');
+  form.append('enable_forced_alignment', backendDefaults.enable_forced_alignment ? 'true' : 'false');
 
   try {
     const data = await apiClient.postForm('/api/transcribe', form);
@@ -912,25 +1544,27 @@ $('generateBtn').addEventListener('click', async () => {
     pollHandle = setInterval(checkJob, 900);
     checkJob();
   } catch (err) {
-    showError(err.message, true);
+    showError(err.message, false);
+    setActiveNav('new');
     updateGenerateButtonState();
   }
 });
-
-function setProgress(value, title, message) {
-  $('progressBar').style.width = `${value}%`;
-  $('progressPercent').textContent = `${value}%`;
-  $('progressTitle').textContent = title;
-  $('progressMessage').textContent = message;
-}
 
 async function checkJob() {
   if (!currentJob) return;
   try {
     const job = await apiClient.getJson(`/api/jobs/${encodeURIComponent(currentJob)}`);
-    setProgress(job.progress || 0, job.status === 'completed' ? 'Transcription complete' : 'Transcribing', job.message || 'Processing…');
+    const friendly = formatFriendlyProgressMessage(job.message, job.progress || 0);
+    if (job.message) recordDeveloperLog(`Job ${currentJob}: [${job.progress || 0}%] ${job.message}`);
+    if (job.filename) $('progressFilename').textContent = job.filename;
+    setProgress(
+      job.progress || 0,
+      job.status === 'completed' ? 'Subtitles ready' : 'Creating subtitles',
+      job.status === 'completed' ? 'Opening editor…' : friendly
+    );
     if (job.status === 'completed') {
       clearInterval(pollHandle);
+      pollHandle = null;
       updateGenerateButtonState();
       if (job.project_id) {
         await openProject(job.project_id, false, true);
@@ -944,79 +1578,68 @@ async function checkJob() {
         setSaveState('saved', 'Saved');
         setActiveNav('editor');
       }
+    } else if (job.status === 'cancelled') {
+      clearInterval(pollHandle);
+      pollHandle = null;
+      setActiveNav('new');
+      updateGenerateButtonState();
     } else if (job.status === 'error') {
       clearInterval(pollHandle);
-      showError(job.message, true);
+      pollHandle = null;
+      showError(job.message || 'Subtitle generation failed.', false);
+      setActiveNav('new');
       updateGenerateButtonState();
     }
   } catch (err) {
     clearInterval(pollHandle);
-    showError(err.message, true);
+    pollHandle = null;
+    showError(err.message, false);
     updateGenerateButtonState();
   }
 }
 
-function renderComparison(result) {
-  $('compareWhisperText').textContent = result.whisper_raw_text || 'Not run';
-  if (result.hinglish_raw_text && !result.indic_raw_text) {
-    $('compareSecondaryLabel').textContent = 'HINGLISH CANDIDATE RAW TRANSCRIPT (UNALTERED)';
-    $('compareIndicText').textContent = result.hinglish_raw_text;
-  } else {
-    $('compareSecondaryLabel').textContent = 'AI4BHARAT RAW TRANSCRIPT (UNALTERED)';
-    $('compareIndicText').textContent = result.indic_raw_text || 'Not run';
-  }
-  $('compareFinalText').textContent = result.script_text || result.raw_text || '(empty)';
-  $('finalCompareLabel').textContent = result.punctuated_text ? 'FINAL OUTPUT (WORD-INVARIANT PUNCTUATION + SCRIPT)' : 'FINAL TRANSCRIPT';
-
-  const comp = result.comparison || {};
-  const disagreements = comp.disagreements || [];
-  $('disagreeCount').textContent = String(disagreements.length);
-  $('comparisonBox').open = disagreements.length > 0;
-
-  const dList = $('disagreementList');
-  dList.innerHTML = '';
-  if (!disagreements.length) {
-    dList.innerHTML = '<span style="font-size:10px;color:#7c7f8a">No disagreements flagged.</span>';
-  } else {
-    disagreements.forEach(d => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'disagree-pill';
-      const pTxt = d.primary_text || d.indic_text || '—';
-      const sTxt = d.secondary_text || d.whisper_text || '—';
-      btn.textContent = `[${timecode(d.start).slice(3, 8)}] Primary: "${pTxt}" vs Secondary: "${sTxt}"`;
-      btn.addEventListener('click', () => seekPlayer(d.start));
-      dList.appendChild(btn);
-    });
-  }
-
-  const tList = $('termChangeList');
-  tList.innerHTML = '';
-  const changes = comp.evidence_transfers || comp.terminology_changes || [];
-  if (!changes.length) {
-    tList.innerHTML = '<span style="font-size:10px;color:#7c7f8a">None</span>';
-  } else {
-    changes.forEach(c => {
-      const span = document.createElement('span');
-      span.className = 'term-pill';
-      span.textContent = `${c.original} → ${c.selected || c.normalized} (${c.reason})`;
-      tList.appendChild(span);
-    });
-  }
-}
-
+// ---------- Media Preview & Synchronized Highlighting ----------
 function getActiveMedia() {
   const vid = $('videoPlayer');
   const aud = $('audioPlayer');
   return !vid.classList.contains('hidden') ? vid : aud;
 }
 
+function formatShortTime(sec) {
+  const total = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(total / 60);
+  const s = Math.floor(total % 60);
+  const tenths = Math.floor((total % 1) * 10);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${tenths}`;
+}
+
+function updatePlayButtonLabels(playing) {
+  const txt = playing ? 'Pause' : 'Play';
+  $('previewPlayBtn').textContent = txt;
+  $('timelinePlayBtn').textContent = txt;
+  $('previewStateLabel').textContent = playing ? 'Playing' : 'Paused';
+}
+
+function togglePreviewPlay() {
+  const active = getActiveMedia();
+  if (!active || !active.src) return;
+  if (active.paused) {
+    active.play().catch(() => { });
+  } else {
+    active.pause();
+  }
+}
+
+$('previewPlayBtn').addEventListener('click', togglePreviewPlay);
+$('timelinePlayBtn').addEventListener('click', togglePreviewPlay);
+
 function setupMediaPlayer(mediaInfo) {
-  const wrap = $('mediaPreviewWrap');
   const vid = $('videoPlayer');
   const aud = $('audioPlayer');
   vid.classList.add('hidden');
   aud.classList.add('hidden');
+  $('audioPlaceholder').classList.add('hidden');
+
   const mediaUrl = apiClient.url(mediaInfo.mediaUrl || `/api/media/${mediaInfo.id}`);
   const activePlayer = mediaInfo.is_video ? vid : aud;
   if (apiClient.isHostedOrigin) {
@@ -1026,29 +1649,50 @@ function setupMediaPlayer(mediaInfo) {
   }
   activePlayer.src = mediaUrl;
   activePlayer.classList.remove('hidden');
-  wrap.classList.remove('hidden');
+  $('mediaPreviewWrap').classList.toggle('is-audio', !mediaInfo.is_video);
+  if (!mediaInfo.is_video) $('audioPlaceholder').classList.remove('hidden');
+
+  activePlayer.onplay = () => updatePlayButtonLabels(true);
+  activePlayer.onpause = () => updatePlayButtonLabels(false);
+  activePlayer.onended = () => updatePlayButtonLabels(false);
 
   activePlayer.onloadedmetadata = () => {
     if (Number.isFinite(activePlayer.duration) && activePlayer.duration > 0) {
       currentDurationSec = activePlayer.duration;
+      $('previewTimeReadout').textContent = `${formatShortTime(activePlayer.currentTime)} / ${formatShortTime(currentDurationSec)}`;
       drawTimeline();
     }
   };
 
   activePlayer.ontimeupdate = () => {
-    const t = activePlayer.currentTime;
-    const idx = segments.findIndex(s => t >= s.start && t <= s.end);
+    const t = activePlayer.currentTime || 0;
+    $('previewTimeReadout').textContent = `${formatShortTime(t)} / ${formatShortTime(currentDurationSec || activePlayer.duration || 0)}`;
+    $('timelineTimecode').textContent = timecode(t);
+
+    const idx = segments.findIndex((s) => t >= s.start && t <= s.end);
     $('liveCaption').textContent = idx >= 0 ? segments[idx].text : '—';
+
     const rows = $('segmentsBody').querySelectorAll('tr');
     rows.forEach((tr, i) => tr.classList.toggle('active-cue', i === idx));
 
-    document.querySelectorAll('.word-chip').forEach((chip) => {
+    if (idx >= 0 && idx !== lastActiveCueIdx && !activePlayer.paused) {
+      lastActiveCueIdx = idx;
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && rows[idx]) {
+        rows[idx].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    } else if (idx < 0) {
+      lastActiveCueIdx = -1;
+    }
+
+    $('segmentsBody').querySelectorAll('.word-chip').forEach((chip) => {
       const ws = Number(chip.dataset.start);
       const we = Number(chip.dataset.end);
       chip.classList.toggle('active-word', t >= ws && t <= we);
     });
     drawTimeline();
   };
+  updatePlayButtonLabels(false);
 }
 
 function seekPlayer(seconds, autoPlay = true) {
@@ -1056,29 +1700,29 @@ function seekPlayer(seconds, autoPlay = true) {
   if (active && active.src) {
     active.currentTime = Math.max(0, Number(seconds) || 0);
     if (autoPlay) active.play().catch(() => {});
+    $('timelineTimecode').textContent = timecode(active.currentTime);
     drawTimeline();
   }
 }
 
-// ---------- Interactive Waveform & Cue Timeline ----------
-
+// ---------- Waveform & Cue Timeline ----------
 function drawTimeline() {
   const canvas = $('timelineCanvas');
   if (!canvas || $('editorPanel').classList.contains('hidden')) return;
   const scrollWrap = $('timelineScroll');
   const zoom = Number($('timelineZoom').value) || 1;
-  const baseWidth = Math.max(700, scrollWrap.clientWidth || 880);
+  const baseWidth = Math.max(500, scrollWrap.clientWidth || 860);
   const width = Math.round(baseWidth * zoom);
   if (canvas.width !== width) canvas.width = width;
   const height = canvas.height;
   const ctx = canvas.getContext('2d');
   ctx.clearRect(0, 0, width, height);
 
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
   const dur = Math.max(currentDurationSec || 0.1, segments.length ? segments[segments.length - 1].end : 1);
 
-  // Draw waveform envelope
   if (waveformPeaks.length) {
-    ctx.fillStyle = '#2d3240';
+    ctx.fillStyle = isDark ? '#323746' : '#cfd4df';
     const barW = width / waveformPeaks.length;
     waveformPeaks.forEach((pk, idx) => {
       const barH = Math.max(2, pk * (height * 0.56));
@@ -1088,22 +1732,27 @@ function drawTimeline() {
     });
   }
 
-  // Draw cue bands
   const activeMedia = getActiveMedia();
   const playT = activeMedia && activeMedia.src ? (activeMedia.currentTime || 0) : 0;
-  segments.forEach((seg) => {
+  segments.forEach((seg, i) => {
     const x1 = (Number(seg.start) / dur) * width;
     const x2 = Math.max(x1 + 3, (Number(seg.end) / dur) * width);
     const active = playT >= seg.start && playT <= seg.end;
-    ctx.fillStyle = active ? 'rgba(112, 199, 154, 0.30)' : 'rgba(130, 150, 195, 0.17)';
+    ctx.fillStyle = active
+      ? (isDark ? 'rgba(79, 131, 241, 0.34)' : 'rgba(37, 99, 235, 0.22)')
+      : (isDark ? 'rgba(138, 148, 173, 0.16)' : 'rgba(100, 116, 139, 0.12)');
     ctx.fillRect(x1, 4, x2 - x1, height - 8);
-    ctx.strokeStyle = active ? '#70c79a' : '#4a5266';
+    ctx.strokeStyle = active ? (isDark ? '#5b8def' : '#2563eb') : (isDark ? '#4a5062' : '#9aa3b4');
     ctx.strokeRect(x1, 4, x2 - x1, height - 8);
+    if (x2 - x1 >= 24) {
+      ctx.fillStyle = isDark ? '#c5cad6' : '#474c59';
+      ctx.font = '10px sans-serif';
+      ctx.fillText(String(i + 1), x1 + 4, 15);
+    }
   });
 
-  // Draw playhead
   const px = Math.min(width - 1, Math.max(0, (playT / dur) * width));
-  ctx.strokeStyle = '#f28b82';
+  ctx.strokeStyle = isDark ? '#f2847d' : '#dc2626';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(px, 0);
@@ -1113,6 +1762,7 @@ function drawTimeline() {
 }
 
 $('timelineZoom').addEventListener('change', drawTimeline);
+window.addEventListener('resize', drawTimeline);
 $('timelineCanvas').addEventListener('click', (e) => {
   const rect = $('timelineCanvas').getBoundingClientRect();
   const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -1120,8 +1770,7 @@ $('timelineCanvas').addEventListener('click', (e) => {
   seekPlayer(ratio * dur, true);
 });
 
-// ---------- Timecode & Cue / Word Actions ----------
-
+// ---------- Timecode, Word Inspector & Cue Editing ----------
 function timecode(sec) {
   const totalMs = Math.max(0, Math.round((Number(sec) || 0) * 1000));
   const h = Math.floor(totalMs / 3600000);
@@ -1139,16 +1788,26 @@ function parseTime(value) {
   return Number.isFinite(val) ? Math.max(0, val) : 0;
 }
 
+function round3(v) {
+  return Math.round((Number(v) || 0) * 1000) / 1000;
+}
+
 function syncCueTextFromWords(cue) {
-  cue.text = (cue.words || []).map(w => w.text.trim()).filter(Boolean).join(' ').trim();
+  cue.text = (cue.words || []).map((w) => String(w.text || '').trim()).filter(Boolean).join(' ').trim();
   if (cue.words && cue.words.length) {
-    const validStarts = cue.words.map(w => Number(w.start)).filter(Number.isFinite);
-    const validEnds = cue.words.map(w => Number(w.end)).filter(Number.isFinite);
+    const validStarts = cue.words.map((w) => Number(w.start)).filter(Number.isFinite);
+    const validEnds = cue.words.map((w) => Number(w.end)).filter(Number.isFinite);
     if (validStarts.length && validEnds.length) {
       cue.start = Math.min(...validStarts);
       cue.end = Math.max(cue.start + 0.05, Math.max(...validEnds));
     }
   }
+}
+
+function closeWordInspector() {
+  selectedWordLoc = null;
+  $('wordInspector').classList.add('hidden');
+  renderSegments();
 }
 
 function selectWord(cueIdx, wordIdx) {
@@ -1158,12 +1817,15 @@ function selectWord(cueIdx, wordIdx) {
   selectedWordLoc = { cueIdx, wordIdx };
   $('wordInspector').classList.remove('hidden');
   $('selectedWordInput').value = w.text;
-  $('selectedWordTime').textContent = `${Number(w.start).toFixed(2)}s -> ${Number(w.end).toFixed(2)}s (${w.source || 'asr'})`;
-  $('moveWordPrevBtn').disabled = cueIdx === 0 && wordIdx > 0 ? false : (cueIdx === 0 && wordIdx === 0);
-  $('moveWordNextBtn').disabled = cueIdx >= segments.length - 1 && wordIdx >= cue.words.length - 1;
+  $('selectedWordStartInput').value = Number(w.start).toFixed(2);
+  $('selectedWordEndInput').value = Number(w.end).toFixed(2);
+  $('moveWordPrevBtn').disabled = cueIdx === 0;
+  $('moveWordNextBtn').disabled = cueIdx >= segments.length - 1;
   renderSegments();
   seekPlayer(w.start, false);
 }
+
+$('clearWordSelBtn').addEventListener('click', closeWordInspector);
 
 $('playWordBtn').addEventListener('click', () => {
   if (!selectedWordLoc) return;
@@ -1182,8 +1844,8 @@ $('selectedWordInput').addEventListener('change', () => {
   const parts = val.split(/\s+/).filter(Boolean);
   if (parts.length === 1) {
     w.text = parts[0];
+    w.source = 'user_edited';
   } else {
-    // User split/expanded a single word into multiple words: preserve original span explicitly without fake per-word timings
     const spanS = Number(w.start);
     const spanE = Number(w.end);
     const inserted = parts.map((p) => ({
@@ -1201,6 +1863,30 @@ $('selectedWordInput').addEventListener('change', () => {
   scheduleAutoSave(400);
 });
 
+function applySelectedWordTimestampEdit() {
+  if (!selectedWordLoc) return;
+  const cue = segments[selectedWordLoc.cueIdx];
+  const w = cue?.words?.[selectedWordLoc.wordIdx];
+  if (!w) return;
+  const nextS = Math.max(0, round3($('selectedWordStartInput').value));
+  const nextE = Math.max(nextS + 0.04, round3($('selectedWordEndInput').value));
+  if (nextS === round3(w.start) && nextE === round3(w.end)) return;
+  pushUndoSnapshot();
+  w.start = nextS;
+  w.end = nextE;
+  w.source = 'user_edited';
+  w.is_estimated = false;
+  syncCueTextFromWords(cue);
+  $('selectedWordStartInput').value = nextS.toFixed(2);
+  $('selectedWordEndInput').value = nextE.toFixed(2);
+  renderSegments();
+  drawTimeline();
+  scheduleAutoSave(400);
+}
+
+$('selectedWordStartInput').addEventListener('change', applySelectedWordTimestampEdit);
+$('selectedWordEndInput').addEventListener('change', applySelectedWordTimestampEdit);
+
 $('deleteWordBtn').addEventListener('click', () => {
   if (!selectedWordLoc) return;
   const { cueIdx, wordIdx } = selectedWordLoc;
@@ -1210,13 +1896,11 @@ $('deleteWordBtn').addEventListener('click', () => {
   cue.words.splice(wordIdx, 1);
   if (!cue.words.length) {
     segments.splice(cueIdx, 1);
-    selectedWordLoc = null;
-    $('wordInspector').classList.add('hidden');
+    closeWordInspector();
   } else {
     syncCueTextFromWords(cue);
-    selectedWordLoc = { cueIdx, wordIdx: Math.min(wordIdx, cue.words.length - 1) };
+    selectWord(cueIdx, Math.min(wordIdx, cue.words.length - 1));
   }
-  renderSegments();
   drawTimeline();
   scheduleAutoSave(300);
 });
@@ -1234,8 +1918,7 @@ $('moveWordPrevBtn').addEventListener('click', () => {
   } else {
     syncCueTextFromWords(segments[cueIdx]);
   }
-  selectedWordLoc = { cueIdx: cueIdx - 1, wordIdx: segments[cueIdx - 1].words.length - 1 };
-  renderSegments();
+  selectWord(cueIdx - 1, segments[cueIdx - 1].words.length - 1);
   drawTimeline();
   scheduleAutoSave(300);
 });
@@ -1255,26 +1938,31 @@ $('moveWordNextBtn').addEventListener('click', () => {
   } else {
     syncCueTextFromWords(segments[cueIdx]);
   }
-  selectedWordLoc = { cueIdx: targetCueIdx, wordIdx: 0 };
-  renderSegments();
+  selectWord(targetCueIdx, 0);
   drawTimeline();
   scheduleAutoSave(300);
 });
 
-$('splitCueBtn').addEventListener('click', () => {
-  if (!segments.length) return;
+function resolveTargetCueIndex() {
+  if (selectedWordLoc && selectedWordLoc.cueIdx < segments.length) return selectedWordLoc.cueIdx;
   const active = getActiveMedia();
   const playT = active && active.src ? (active.currentTime || 0) : 0;
+  const atTime = segments.findIndex((s) => playT >= s.start && playT <= s.end);
+  return atTime >= 0 ? atTime : 0;
+}
 
-  let cueIdx = selectedWordLoc ? selectedWordLoc.cueIdx : segments.findIndex(s => playT >= s.start && playT <= s.end);
-  if (cueIdx < 0) cueIdx = 0;
+function splitCueAt(cueIdx, forcedWordIdx = null) {
   const cue = segments[cueIdx];
   ensureCueWords();
   if (!cue || cue.words.length < 2) return;
+  const active = getActiveMedia();
+  const playT = active && active.src ? (active.currentTime || 0) : 0;
 
-  let splitAt = selectedWordLoc && selectedWordLoc.cueIdx === cueIdx && selectedWordLoc.wordIdx > 0
-    ? selectedWordLoc.wordIdx
-    : cue.words.findIndex(w => w.start >= playT);
+  let splitAt = forcedWordIdx !== null
+    ? forcedWordIdx
+    : (selectedWordLoc && selectedWordLoc.cueIdx === cueIdx && selectedWordLoc.wordIdx > 0
+      ? selectedWordLoc.wordIdx
+      : cue.words.findIndex((w) => w.start >= playT));
   if (splitAt <= 0 || splitAt >= cue.words.length) {
     splitAt = Math.max(1, Math.floor(cue.words.length / 2));
   }
@@ -1287,11 +1975,20 @@ $('splitCueBtn').addEventListener('click', () => {
   syncCueTextFromWords(leftCue);
   syncCueTextFromWords(rightCue);
   segments.splice(cueIdx, 1, leftCue, rightCue);
-  selectedWordLoc = null;
-  $('wordInspector').classList.add('hidden');
-  renderSegments();
+  closeWordInspector();
   drawTimeline();
   scheduleAutoSave(300);
+}
+
+$('splitCueBtn').addEventListener('click', () => {
+  if (!segments.length) return;
+  splitCueAt(resolveTargetCueIndex());
+});
+
+$('mergeCueBtn').addEventListener('click', () => {
+  if (segments.length < 2) return;
+  const idx = Math.min(resolveTargetCueIndex(), segments.length - 2);
+  mergeWithNextCue(idx);
 });
 
 $('addCueBtn').addEventListener('click', () => {
@@ -1309,55 +2006,13 @@ $('addCueBtn').addEventListener('click', () => {
       { start: s, end: e, text: 'subtitle', source: 'user_edited', is_estimated: true },
     ],
   });
+  segments.sort((a, b) => a.start - b.start);
   renderSegments();
   drawTimeline();
   scheduleAutoSave(300);
 });
 
-function round3(v) {
-  return Math.round((Number(v) || 0) * 1000) / 1000;
-}
-
-function mergeWithNextCue(idx) {
-  if (idx < 0 || idx >= segments.length - 1) return;
-  pushUndoSnapshot();
-  ensureCueWords();
-  const combinedWords = [...segments[idx].words, ...segments[idx + 1].words];
-  const mergedCue = { start: segments[idx].start, end: segments[idx + 1].end, words: combinedWords, text: '' };
-  syncCueTextFromWords(mergedCue);
-  segments.splice(idx, 2, mergedCue);
-  selectedWordLoc = null;
-  $('wordInspector').classList.add('hidden');
-  renderSegments();
-  drawTimeline();
-  scheduleAutoSave(300);
-}
-
-function deleteCueAt(idx) {
-  if (idx < 0 || idx >= segments.length) return;
-  pushUndoSnapshot();
-  segments.splice(idx, 1);
-  selectedWordLoc = null;
-  $('wordInspector').classList.add('hidden');
-  renderSegments();
-  drawTimeline();
-  scheduleAutoSave(300);
-}
-
-function moveCue(idx, delta) {
-  const targetIdx = idx + delta;
-  if (targetIdx < 0 || targetIdx >= segments.length) return;
-  pushUndoSnapshot();
-  const tmp = segments[idx];
-  segments[idx] = segments[targetIdx];
-  segments[targetIdx] = tmp;
-  selectedWordLoc = null;
-  renderSegments();
-  drawTimeline();
-  scheduleAutoSave(250);
-}
-
-function doUndo() {
+$('undoBtn').addEventListener('click', () => {
   if (!undoStack.length) return;
   redoStack.push({ segments: cloneSegments(segments), selectedWordLoc: selectedWordLoc ? { ...selectedWordLoc } : null });
   const prev = undoStack.pop();
@@ -1367,9 +2022,9 @@ function doUndo() {
   renderSegments();
   drawTimeline();
   scheduleAutoSave(300);
-}
+});
 
-function doRedo() {
+$('redoBtn').addEventListener('click', () => {
   if (!redoStack.length) return;
   undoStack.push({ segments: cloneSegments(segments), selectedWordLoc: selectedWordLoc ? { ...selectedWordLoc } : null });
   const nxt = redoStack.pop();
@@ -1379,300 +2034,465 @@ function doRedo() {
   renderSegments();
   drawTimeline();
   scheduleAutoSave(300);
-}
+});
 
-$('undoBtn').addEventListener('click', doUndo);
-$('redoBtn').addEventListener('click', doRedo);
+// Keyboard shortcuts
 document.addEventListener('keydown', (e) => {
   if ($('editorPanel').classList.contains('hidden')) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
-    if (document.activeElement?.tagName !== 'INPUT') {
-      e.preventDefault();
-      doUndo();
-    }
-  } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
-    if (document.activeElement?.tagName !== 'INPUT') {
-      e.preventDefault();
-      doRedo();
-    }
+  const tag = document.activeElement?.tagName;
+  const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !inInput) {
+    e.preventDefault();
+    $('undoBtn').click();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y' && !inInput) {
+    e.preventDefault();
+    $('redoBtn').click();
+  } else if (e.code === 'Space' && !inInput) {
+    e.preventDefault();
+    togglePreviewPlay();
   }
 });
 
-// ---------- Find & Replace ----------
+// Find & Replace
+$('toggleFindBtn').addEventListener('click', () => {
+  const bar = $('findReplaceBar');
+  bar.classList.toggle('hidden');
+  if (!bar.classList.contains('hidden')) $('findInput').focus();
+});
 
 function refreshFindMatches() {
-  findQuery = $('findInput').value.trim();
+  findQuery = ($('findInput').value || '').trim().toLowerCase();
   findMatches = [];
   if (findQuery) {
-    const qLower = findQuery.toLowerCase();
     segments.forEach((seg, ci) => {
-      if (String(seg.text || '').toLowerCase().includes(qLower)) {
-        findMatches.push(ci);
-      }
+      (seg.words || []).forEach((w, wi) => {
+        if (String(w.text || '').toLowerCase().includes(findQuery)) {
+          findMatches.push({ cueIdx: ci, wordIdx: wi });
+        }
+      });
     });
   }
-  $('findCount').textContent = findQuery ? `${findMatches.length} cue match(es)` : '';
+  findCursor = findMatches.length ? 0 : -1;
+  $('findCount').textContent = findQuery ? `${findMatches.length} match${findMatches.length === 1 ? '' : 'es'}` : '';
 }
 
 $('findInput').addEventListener('input', () => {
-  findCursor = -1;
   refreshFindMatches();
   renderSegments();
 });
 
 $('findNextBtn').addEventListener('click', () => {
-  refreshFindMatches();
   if (!findMatches.length) return;
+  const target = findMatches[findCursor % findMatches.length];
   findCursor = (findCursor + 1) % findMatches.length;
-  const targetCueIdx = findMatches[findCursor];
-  const row = $('segmentsBody').querySelectorAll('tr')[targetCueIdx];
-  if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  seekPlayer(segments[targetCueIdx].start, false);
+  selectWord(target.cueIdx, target.wordIdx);
 });
 
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function replaceTextPreservingTimings(seg, q, rep, onlyFirst) {
-  const re = new RegExp(escapeRegExp(q), onlyFirst ? 'i' : 'gi');
-  let replaced = false;
-  if (Array.isArray(seg.words) && seg.words.length) {
-    for (let i = 0; i < seg.words.length; i += 1) {
-      const wt = String(seg.words[i].text || '');
-      if (re.test(wt)) {
-        re.lastIndex = 0;
-        const newWt = wt.replace(re, rep).trim();
-        seg.words[i].text = newWt || wt;
-        seg.words[i].source = 'user_edited';
-        replaced = true;
-        if (onlyFirst) break;
-      }
-    }
-  }
-  if (!replaced) {
-    seg.text = String(seg.text || '').replace(re, rep);
-  } else {
-    seg.text = seg.words.map(w => w.text.trim()).filter(Boolean).join(' ').trim();
-  }
+function replaceWordTokenPreservingTiming(wordObj, regex, repl) {
+  wordObj.text = wordObj.text.replace(regex, repl);
+  wordObj.source = 'user_edited';
 }
 
 $('replaceOneBtn').addEventListener('click', () => {
-  const q = $('findInput').value;
-  const rep = $('replaceInput').value;
+  const q = ($('findInput').value || '').trim();
+  const repl = $('replaceInput').value;
   if (!q) return;
-  refreshFindMatches();
+  if (!findMatches.length) refreshFindMatches();
   if (!findMatches.length) return;
-  const idx = findCursor >= 0 && findCursor < findMatches.length ? findMatches[findCursor] : findMatches[0];
+  const loc = selectedWordLoc && findMatches.some((m) => m.cueIdx === selectedWordLoc.cueIdx && m.wordIdx === selectedWordLoc.wordIdx)
+    ? selectedWordLoc
+    : findMatches[0];
+  const cue = segments[loc.cueIdx];
+  const w = cue?.words?.[loc.wordIdx];
+  if (!w) return;
   pushUndoSnapshot();
-  replaceTextPreservingTimings(segments[idx], q, rep, true);
+  const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+  replaceWordTokenPreservingTiming(w, rx, repl);
+  syncCueTextFromWords(cue);
   refreshFindMatches();
   renderSegments();
-  scheduleAutoSave(350);
+  scheduleAutoSave(300);
 });
 
 $('replaceAllBtn').addEventListener('click', () => {
-  const q = $('findInput').value;
-  const rep = $('replaceInput').value;
+  const q = ($('findInput').value || '').trim();
+  const repl = $('replaceInput').value;
   if (!q) return;
   refreshFindMatches();
   if (!findMatches.length) return;
   pushUndoSnapshot();
-  findMatches.forEach((ci) => replaceTextPreservingTimings(segments[ci], q, rep, false));
+  const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  segments.forEach((cue) => {
+    let touched = false;
+    (cue.words || []).forEach((w) => {
+      if (rx.test(w.text)) {
+        rx.lastIndex = 0;
+        replaceWordTokenPreservingTiming(w, rx, repl);
+        touched = true;
+      }
+      rx.lastIndex = 0;
+    });
+    if (touched) syncCueTextFromWords(cue);
+  });
   refreshFindMatches();
   renderSegments();
-  scheduleAutoSave(350);
+  scheduleAutoSave(300);
 });
 
-// ---------- Render Table & Word Chips ----------
+function mergeWithNextCue(index) {
+  if (index < 0 || index >= segments.length - 1) return;
+  pushUndoSnapshot();
+  const a = segments[index];
+  const b = segments[index + 1];
+  const mergedWords = [...(a.words || []), ...(b.words || [])];
+  a.end = b.end;
+  a.words = mergedWords;
+  syncCueTextFromWords(a);
+  segments.splice(index + 1, 1);
+  closeWordInspector();
+  drawTimeline();
+  scheduleAutoSave(300);
+}
+
+function updateCueWordsAfterLineEdit(seg, newText) {
+  const newTokens = newText.trim().split(/\s+/).filter(Boolean);
+  const oldWords = Array.isArray(seg.words) ? seg.words : [];
+  if (!newTokens.length) {
+    seg.text = '';
+    seg.words = [];
+    return;
+  }
+  const s = Number(seg.start) || 0;
+  const e = Math.max(s + 0.05, Number(seg.end) || s + 0.5);
+  if (newTokens.length === oldWords.length) {
+    seg.words = oldWords.map((w, idx) => ({ ...w, text: newTokens[idx], source: 'user_edited' }));
+  } else {
+    seg.words = newTokens.map((tok, idx) => {
+      const matched = oldWords[idx];
+      return {
+        start: matched ? Number(matched.start) : s,
+        end: matched ? Number(matched.end) : e,
+        text: tok,
+        source: 'user_edited',
+        is_estimated: !matched,
+      };
+    });
+  }
+  seg.text = newText.trim();
+}
 
 function renderSegments() {
-  const body = $('segmentsBody');
-  body.innerHTML = '';
-  const qLower = (findQuery || '').toLowerCase();
+  ensureCueWords();
+  const tbody = $('segmentsBody');
+  tbody.innerHTML = '';
 
-  segments.forEach((seg, i) => {
+  segments.forEach((seg, index) => {
     const tr = document.createElement('tr');
-    const num = document.createElement('td');
-    num.className = 'num';
-    const numTxt = document.createElement('span');
-    numTxt.textContent = String(i + 1);
-    numTxt.title = 'Seek preview to this cue';
-    numTxt.addEventListener('click', () => seekPlayer(seg.start));
-    num.appendChild(numTxt);
 
-    const ord = document.createElement('span');
-    ord.className = 'order-btns';
+    const numTd = document.createElement('td');
+    numTd.className = 'col-num';
+    const numBtn = document.createElement('button');
+    numBtn.type = 'button';
+    numBtn.className = 'cue-num-btn';
+    numBtn.textContent = index + 1;
+    numBtn.title = `Seek preview to ${timecode(seg.start)}`;
+    numBtn.addEventListener('click', () => seekPlayer(seg.start, true));
+
+    const orderWrap = document.createElement('span');
+    orderWrap.className = 'order-btns';
+
     const up = document.createElement('button');
     up.type = 'button';
     up.className = 'order-btn';
     up.textContent = '↑';
-    up.title = 'Move subtitle up';
-    up.disabled = i === 0;
-    up.addEventListener('click', (e) => { e.stopPropagation(); moveCue(i, -1); });
+    up.title = 'Move cue up';
+    up.disabled = index === 0;
+    up.addEventListener('click', () => {
+      if (index === 0) return;
+      pushUndoSnapshot();
+      [segments[index - 1], segments[index]] = [segments[index], segments[index - 1]];
+      closeWordInspector();
+      drawTimeline();
+      scheduleAutoSave(400);
+    });
 
     const dn = document.createElement('button');
     dn.type = 'button';
     dn.className = 'order-btn';
     dn.textContent = '↓';
-    dn.title = 'Move subtitle down';
-    dn.disabled = i === segments.length - 1;
-    dn.addEventListener('click', (e) => { e.stopPropagation(); moveCue(i, 1); });
-
-    ord.appendChild(up);
-    ord.appendChild(dn);
-    num.appendChild(ord);
-    tr.appendChild(num);
-
-    [['start', 'time'], ['end', 'time']].forEach(([key, cls]) => {
-      const td = document.createElement('td');
-      const input = document.createElement('input');
-      input.className = cls;
-      input.value = timecode(seg[key]);
-      input.setAttribute('aria-label', `${key} for subtitle ${i + 1}`);
-      input.addEventListener('focus', () => { input.dataset.before = input.value; });
-      input.addEventListener('input', () => {
-        seg[key] = parseTime(input.value);
-        drawTimeline();
-        scheduleAutoSave(500);
-      });
-      input.addEventListener('blur', () => {
-        if (input.dataset.before !== input.value) {
-          pushUndoSnapshot();
-        }
-        seg[key] = parseTime(input.value);
-        drawTimeline();
-        if (hasUnsavedChanges) flushPendingSave();
-      });
-      td.appendChild(input);
-      tr.appendChild(td);
+    dn.title = 'Move cue down';
+    dn.disabled = index === segments.length - 1;
+    dn.addEventListener('click', () => {
+      if (index >= segments.length - 1) return;
+      pushUndoSnapshot();
+      [segments[index + 1], segments[index]] = [segments[index], segments[index + 1]];
+      closeWordInspector();
+      drawTimeline();
+      scheduleAutoSave(400);
     });
 
-    // Cue text input + interactive word chips
-    const tdTxt = document.createElement('td');
-    const txtInput = document.createElement('input');
-    txtInput.className = 'text';
-    txtInput.value = seg.text;
-    txtInput.setAttribute('aria-label', `text for subtitle ${i + 1}`);
-    txtInput.addEventListener('focus', () => { txtInput.dataset.before = txtInput.value; });
-    txtInput.addEventListener('input', () => {
-      seg.text = txtInput.value;
-      scheduleAutoSave(650);
+    orderWrap.appendChild(up);
+    orderWrap.appendChild(dn);
+    numTd.appendChild(numBtn);
+    numTd.appendChild(orderWrap);
+
+    const startTd = document.createElement('td');
+    startTd.className = 'col-time';
+    const startInput = document.createElement('input');
+    startInput.type = 'text';
+    startInput.className = 'time';
+    startInput.value = timecode(seg.start);
+    startInput.setAttribute('aria-label', `Cue ${index + 1} start`);
+    startInput.addEventListener('change', () => {
+      pushUndoSnapshot();
+      const prevStart = Number(seg.start) || 0;
+      const nextStart = parseTime(startInput.value);
+      const delta = nextStart - prevStart;
+      seg.start = nextStart;
+      if (seg.end < seg.start + 0.05) seg.end = round3(seg.start + 0.25);
+      (seg.words || []).forEach((w) => {
+        w.start = Math.max(0, round3(Number(w.start) + delta));
+        w.end = Math.max(w.start + 0.03, round3(Number(w.end) + delta));
+      });
+      renderSegments();
+      drawTimeline();
+      scheduleAutoSave(500);
     });
-    txtInput.addEventListener('blur', () => {
-      const nextText = txtInput.value;
-      if (txtInput.dataset.before !== undefined && txtInput.dataset.before !== nextText) {
-        pushUndoSnapshot();
-        const toks = nextText.trim().split(/\s+/).filter(Boolean);
-        if (Array.isArray(seg.words) && seg.words.length === toks.length) {
-          toks.forEach((tk, wi) => { seg.words[wi].text = tk; });
-        } else {
-          // Different word count after freeform cue edit: preserve cue bounds explicitly without inventing fake sub-word splits
-          seg.words = toks.map((tk) => ({
-            start: Number(seg.start) || 0,
-            end: Number(seg.end) || 0,
-            text: tk,
-            source: 'user_edited',
-            is_estimated: true,
-          }));
-        }
-        renderSegments();
+    startTd.appendChild(startInput);
+
+    const endTd = document.createElement('td');
+    endTd.className = 'col-time';
+    const endInput = document.createElement('input');
+    endInput.type = 'text';
+    endInput.className = 'time';
+    endInput.value = timecode(seg.end);
+    endInput.setAttribute('aria-label', `Cue ${index + 1} end`);
+    endInput.addEventListener('change', () => {
+      pushUndoSnapshot();
+      seg.end = Math.max(seg.start + 0.05, parseTime(endInput.value));
+      if (seg.words && seg.words.length) {
+        const lastW = seg.words[seg.words.length - 1];
+        if (Number(lastW.end) > seg.end) lastW.end = seg.end;
       }
-      if (hasUnsavedChanges) flushPendingSave();
+      renderSegments();
+      drawTimeline();
+      scheduleAutoSave(500);
     });
-    tdTxt.appendChild(txtInput);
+    endTd.appendChild(endInput);
+
+    const textTd = document.createElement('td');
+    const textInput = document.createElement('input');
+    textInput.type = 'text';
+    textInput.className = 'text';
+    textInput.value = seg.text;
+    textInput.setAttribute('aria-label', `Cue ${index + 1} subtitle text`);
+    let editedInCue = false;
+    textInput.addEventListener('input', () => {
+      if (!editedInCue) {
+        pushUndoSnapshot();
+        editedInCue = true;
+      }
+      updateCueWordsAfterLineEdit(seg, textInput.value);
+      scheduleAutoSave(600);
+    });
+    textInput.addEventListener('change', () => {
+      editedInCue = false;
+      renderSegments();
+      drawTimeline();
+    });
+    textTd.appendChild(textInput);
 
     if (Array.isArray(seg.words) && seg.words.length) {
-      const chipsWrap = document.createElement('div');
-      chipsWrap.className = 'word-chips';
-      seg.words.forEach((w, wi) => {
+      const chipWrap = document.createElement('div');
+      chipWrap.className = 'word-chips';
+      seg.words.forEach((w, wIdx) => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'word-chip';
-        btn.dataset.start = String(w.start);
-        btn.dataset.end = String(w.end);
-        if (w.is_estimated) btn.classList.add('estimated');
-        if (selectedWordLoc && selectedWordLoc.cueIdx === i && selectedWordLoc.wordIdx === wi) {
+        if (selectedWordLoc && selectedWordLoc.cueIdx === index && selectedWordLoc.wordIdx === wIdx) {
           btn.classList.add('selected');
         }
-        if (qLower && String(w.text || '').toLowerCase().includes(qLower)) {
+        if (findQuery && String(w.text || '').toLowerCase().includes(findQuery)) {
           btn.classList.add('match-hit');
         }
+        btn.dataset.start = w.start;
+        btn.dataset.end = w.end;
         btn.textContent = w.text;
-        btn.title = `${Number(w.start).toFixed(2)}s - ${Number(w.end).toFixed(2)}s (${w.source || 'asr'})`;
-        btn.addEventListener('click', () => selectWord(i, wi));
-        chipsWrap.appendChild(btn);
+        btn.title = `${Number(w.start).toFixed(2)}s - ${Number(w.end).toFixed(2)}s (click to edit word or seek)`;
+        btn.addEventListener('click', () => selectWord(index, wIdx));
+        chipWrap.appendChild(btn);
       });
-      tdTxt.appendChild(chipsWrap);
+      textTd.appendChild(chipWrap);
     }
-    tr.appendChild(tdTxt);
 
-    // Cue actions (Merge / Delete)
-    const tdAct = document.createElement('td');
-    tdAct.className = 'cue-actions-cell';
-    const wrap = document.createElement('div');
-    wrap.className = 'row-actions';
+    const actTd = document.createElement('td');
+    actTd.className = 'col-cue-act';
+    const rowActs = document.createElement('div');
+    rowActs.className = 'cue-row-actions';
+
+    const splitBtn = document.createElement('button');
+    splitBtn.type = 'button';
+    splitBtn.className = 'icon-btn';
+    splitBtn.title = 'Split cue';
+    splitBtn.disabled = (seg.words || []).length < 2;
+    splitBtn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M16 3h5v5M4 20L21 3M8 3H3v5M14 14l7 7"/></svg>';
+    splitBtn.addEventListener('click', () => splitCueAt(index));
+
     const mergeBtn = document.createElement('button');
     mergeBtn.type = 'button';
-    mergeBtn.className = 'secondary small';
-    mergeBtn.textContent = 'Merge ↓';
-    mergeBtn.disabled = i >= segments.length - 1;
-    mergeBtn.addEventListener('click', () => mergeWithNextCue(i));
+    mergeBtn.className = 'icon-btn';
+    mergeBtn.title = 'Merge with next cue';
+    mergeBtn.disabled = index >= segments.length - 1;
+    mergeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 3v6M12 21v-6M7 6l5 4 5-4M7 18l5-4 5 4"/></svg>';
+    mergeBtn.addEventListener('click', () => mergeWithNextCue(index));
 
-    const delCueBtn = document.createElement('button');
-    delCueBtn.type = 'button';
-    delCueBtn.className = 'danger small';
-    delCueBtn.textContent = '×';
-    delCueBtn.title = 'Delete cue';
-    delCueBtn.addEventListener('click', () => deleteCueAt(i));
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'icon-btn';
+    delBtn.title = 'Delete cue';
+    delBtn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>';
+    delBtn.addEventListener('click', () => {
+      pushUndoSnapshot();
+      segments.splice(index, 1);
+      closeWordInspector();
+      drawTimeline();
+      scheduleAutoSave(300);
+    });
 
-    wrap.appendChild(mergeBtn);
-    wrap.appendChild(delCueBtn);
-    tdAct.appendChild(wrap);
-    tr.appendChild(tdAct);
+    rowActs.appendChild(splitBtn);
+    rowActs.appendChild(mergeBtn);
+    rowActs.appendChild(delBtn);
+    actTd.appendChild(rowActs);
 
-    body.appendChild(tr);
+    tr.appendChild(numTd);
+    tr.appendChild(startTd);
+    tr.appendChild(endTd);
+    tr.appendChild(textTd);
+    tr.appendChild(actTd);
+    tbody.appendChild(tr);
   });
-  $('segmentCount').textContent = `${segments.length} subtitle cues`;
+
+  $('segmentCount').textContent = `${segments.length} cue${segments.length === 1 ? '' : 's'}`;
+}
+
+// ---------- Developer Diagnostics (Settings -> Show Diagnostics Only) ----------
+function renderDiagnosticsHealthFallback() {
+  if (!lastHealthSnapshot) return;
+  const h = lastHealthSnapshot;
+  const gpu = h.gpu || {};
+  const cards = [
+    ['STATUS', 'Connected'],
+    ['GPU', gpu.available ? `${gpu.name} (${gpu.memory_free_mb ?? '?'} MB free / ${gpu.memory_total_mb ?? '?'} MB)` : 'Not available'],
+    ['DEVICE / COMPUTE', `${h.device || '—'} / ${h.compute_type || '—'}`],
+    ['CT2 CUDA COUNT', String(h.ct2_cuda_count ?? 0)],
+    ['ORT PROVIDERS', (h.ort_providers || []).join(', ') || '—'],
+  ];
+  if ($('diagGrid').children.length === 0) {
+    $('diagGrid').innerHTML = cards
+      .map(([k, v]) => `<div class="diag-item"><small>${k}</small><strong>${v}</strong></div>`)
+      .join('');
+  }
+}
+
+function renderComparison(result) {
+  const wrap = $('comparisonWrap');
+  const dList = $('disagreementList');
+  const tList = $('termChangeList');
+  dList.innerHTML = '';
+  tList.innerHTML = '';
+
+  const indText = result.indic_raw_text || '';
+  const hinText = result.hinglish_raw_text || '';
+  const whiText = result.whisper_raw_text || '';
+  const finalText = result.script_text || '';
+
+  if (!indText && !hinText && !whiText) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  wrap.classList.remove('hidden');
+
+  $('compareWhisperText').textContent = whiText || result.raw_text || '—';
+  if (hinText && !indText) {
+    $('compareSecondaryLabel').textContent = 'HINGLISH CANDIDATE';
+    $('compareIndicText').textContent = hinText;
+  } else {
+    $('compareSecondaryLabel').textContent = 'INDICCONFORMER CANDIDATE';
+    $('compareIndicText').textContent = indText || 'Not run';
+  }
+  $('finalCompareLabel').textContent = `FINAL OUTPUT (${formatScriptModeLabel(result.script_mode)})`;
+  $('compareFinalText').textContent = finalText || '—';
+
+  const comp = result.comparison || {};
+  const dis = comp.disagreements || [];
+  const xfers = comp.evidence_transfers || comp.term_normalizations || [];
+  $('disagreeCount').textContent = dis.length;
+
+  dis.slice(0, 24).forEach((d) => {
+    const p = document.createElement('span');
+    p.className = 'disagree-pill';
+    p.textContent = `[${Number(d.start).toFixed(1)}s] ${d.primary_text || d.indic_text || '—'} <> ${d.secondary_text || d.whisper_text || '—'}`;
+    p.title = `${d.reason} (similarity=${d.similarity ?? 0})`;
+    p.addEventListener('click', () => seekPlayer(d.start, true));
+    dList.appendChild(p);
+  });
+
+  if (!xfers.length) {
+    const none = document.createElement('span');
+    none.className = 'term-pill';
+    none.textContent = 'No cross-model Latin evidence transfers';
+    tList.appendChild(none);
+  } else {
+    xfers.slice(0, 24).forEach((c) => {
+      const p = document.createElement('span');
+      p.className = 'term-pill';
+      p.textContent = `${c.original} -> ${c.selected || c.normalized} [${Number(c.start).toFixed(1)}s]`;
+      tList.appendChild(p);
+    });
+  }
 }
 
 function renderDiagnostics(result) {
   const d = result.diagnostics || {};
-  const q = d.audio_quality || result.audio_quality || {};
-  const gpuAfter = d.gpu_after && d.gpu_after.available
-    ? `${d.gpu_after.memory_used_mb} / ${d.gpu_after.memory_total_mb} MB`
-    : 'N/A';
+  const aq = result.audio_quality || d.audio_quality || {};
+  const ar = result.alignment_report || {};
+  const pr = result.punctuation_report || {};
+  const gpuAfter = d.gpu_after || {};
+  const cov = d.audio_coverage_ratio != null ? `${(d.audio_coverage_ratio * 100).toFixed(1)}%` : '—';
 
-  const items = [
-    ['ENGINE / MODEL', `${d.engine || '-'} (${d.model_name || '-'})`],
-    ['DEVICE / PROVIDER', `${(d.device || '-').toUpperCase()} · ${d.provider || d.compute_type || '-'}`],
-    ['AUDIO QUALITY', q.estimated_snr_db !== undefined ? `SNR ${q.estimated_snr_db}dB · ${q.rms_dbfs}dBFS (${d.audio_enhancement_applied || 'none'})` : `${d.audio_duration_sec ?? 0}s`],
-    ['EXTRACT / ENHANCE', `${d.audio_extract_sec ?? 0}s (${d.audio_cache_hit ? 'hit' : 'miss'}) + ${d.audio_enhance_sec ?? 0}s`],
-    ['MODEL LOAD', `${d.model_load_sec ?? 0}s`],
-    ['TRANSCRIBE TIME', `${d.transcribe_sec ?? 0}s (RTF ${d.realtime_factor ?? '-'})`],
-    ['ALIGN / PUNCT / SEG', `${d.alignment_sec ?? 0}s / ${d.punctuation_sec ?? 0}s / ${d.segmentation_sec ?? 0}s`],
-    ['SEGMENTER / COVERAGE', `${d.segmentation_method || '-'} · ${Math.round((d.audio_coverage_ratio || 0) * 100)}%`],
-    ['GPU MEMORY', gpuAfter],
+  const cards = [
+    ['ENGINE / MODEL', `${d.engine || '—'} (${d.model_name || '—'})`],
+    ['DEVICE / PROVIDER', `${d.device || '—'} (${d.provider || '—'})`],
+    ['AUDIO QUALITY', aq.speech_level_dbfs != null ? `RMS ${aq.rms_dbfs} dBFS · SNR ~${aq.estimated_snr_db} dB · ${d.audio_enhancement_applied || 'none'}` : '—'],
+    ['EXTRACT / ENHANCE', `${(d.audio_extract_sec || 0).toFixed(2)}s${d.audio_cache_hit ? ' (cache)' : ''} / ${(d.audio_enhance_sec || 0).toFixed(2)}s`],
+    ['LOAD / ASR TIME', `${(d.model_load_sec || 0).toFixed(2)}s / ${(d.transcribe_sec || 0).toFixed(2)}s`],
+    ['ALIGN / PUNCT / SEG', `${d.alignment_method || '—'} / ${pr.applied ? pr.model_name : 'off'} / ${d.segmentation_method || '—'}`],
     ['WORDS -> CUES', `${d.word_count ?? 0} -> ${d.cue_count ?? 0}`],
+    ['AUDIO COVERAGE', cov],
+    ['GPU MEMORY', gpuAfter.available ? `${gpuAfter.name} (${gpuAfter.memory_free_mb ?? '?'} MB free / ${gpuAfter.memory_total_mb ?? '?'} MB)` : 'Not available'],
+    ['TOTAL PIPELINE', `${(d.total_sec || 0).toFixed(2)}s`],
   ];
 
-  $('diagGrid').innerHTML = items.map(([k, v]) => `<div class="diag-item"><small>${k}</small><strong>${v}</strong></div>`).join('');
-  const notes = (d.alignment_limitations || []).join(' ');
-  $('alignmentNotes').textContent = notes ? `Alignment: ${d.alignment_method}. ${notes}` : '';
+  $('diagGrid').innerHTML = cards
+    .map(([k, v]) => `<div class="diag-item"><small>${k}</small><strong>${v}</strong></div>`)
+    .join('');
+
+  const notes = [
+    ...(d.alignment_limitations || ar.limitations || []),
+    ...(pr.limitations || []),
+    ar.zero_duration_fixed ? `Repaired ${ar.zero_duration_fixed} zero-duration token(s).` : '',
+    ar.overlaps_fixed ? `Trimmed ${ar.overlaps_fixed} overlapping token boundary(s).` : '',
+    ar.anomalous_tails_capped ? `Capped ${ar.anomalous_tails_capped} stretched trailing token(s).` : '',
+  ].filter(Boolean);
+  $('alignmentNotes').textContent = notes.join(' · ') || 'No alignment limitations reported.';
 }
 
-['language', 'audioEnhancement', 'enablePunctuation', 'enableForcedAlignment', 'liveScriptMode', 'liveMaxWords', 'liveCandidate'].forEach(id => {
-  $(id).addEventListener('change', () => {
-    if (currentProjectId && !$('editorPanel').classList.contains('hidden')) {
-      scheduleAutoSave(300);
-    }
-  });
-});
-
-$('resegmentBtn').addEventListener('click', async () => {
+// ---------- Re-Apply Format & Export ----------
+async function applyResegment() {
   if (!currentProjectId && !currentJob) return;
-  setSaveState('saving', 'Saving...');
   try {
+    await flushPendingSave();
     const endpoint = currentProjectId
       ? `/api/projects/${encodeURIComponent(currentProjectId)}/resegment`
       : `/api/jobs/${encodeURIComponent(currentJob)}/resegment`;
@@ -1680,7 +2500,7 @@ $('resegmentBtn').addEventListener('click', async () => {
       source_candidate: $('liveCandidate').value,
       max_words_per_line: Number($('liveMaxWords').value),
       script_mode: $('liveScriptMode').value,
-      enable_punctuation: $('enablePunctuation').checked,
+      enable_punctuation: backendDefaults.enable_punctuation,
     });
     pushUndoSnapshot();
     segments = data.segments || [];
@@ -1693,18 +2513,25 @@ $('resegmentBtn').addEventListener('click', async () => {
     drawTimeline();
     hasUnsavedChanges = false;
     setSaveState('saved', 'Saved');
-    $('resultMeta').textContent = `Updated: ${segments.length} cues (${$('liveCandidate').value}, ${$('liveScriptMode').value}, ${$('liveMaxWords').value}w max)`;
   } catch (err) {
     setSaveState('error', 'Save failed');
     showError(err.message, false);
   }
+}
+
+$('resegmentBtn').addEventListener('click', applyResegment);
+$('devApplyCandidateBtn').addEventListener('click', async () => {
+  await applyResegment();
+  if (currentProjectId) await navigateTo('editor');
 });
 
 $('exportBtn').addEventListener('click', async () => {
-  if (!currentProjectId && !currentJob) return;
-  await flushPendingSave();
-  const format = $('exportFormat').value;
+  if ((!currentProjectId && !currentJob) || isExporting) return;
+  isExporting = true;
+  $('exportBtn').disabled = true;
   try {
+    await flushPendingSave();
+    const format = $('exportFormat').value;
     const endpoint = currentProjectId
       ? `/api/projects/${encodeURIComponent(currentProjectId)}/export`
       : `/api/jobs/${encodeURIComponent(currentJob)}/export`;
@@ -1712,18 +2539,55 @@ $('exportBtn').addEventListener('click', async () => {
     await apiClient.downloadFile(data.download_url, `${currentProjectName || 'subtitles'}.${format}`);
   } catch (err) {
     showError(err.message, false);
+  } finally {
+    isExporting = false;
+    $('exportBtn').disabled = false;
   }
+});
+
+// ---------- Settings Events ----------
+$('prefTheme').addEventListener('change', () => {
+  const val = $('prefTheme').value;
+  saveUiPrefs({ theme: val });
+  applyTheme(val);
+});
+
+$('prefMaxWords').addEventListener('change', () => {
+  const val = $('prefMaxWords').value;
+  saveUiPrefs({ maxWords: val });
+  $('maxWords').value = val;
+  updateCreateSummary();
+});
+
+$('prefWritingStyle').addEventListener('change', () => {
+  const val = $('prefWritingStyle').value;
+  saveUiPrefs({ writingStyle: val });
+  populateScriptSelect($('scriptMode'), $('language').value);
+});
+
+$('prefExportFormat').addEventListener('change', () => {
+  const val = $('prefExportFormat').value;
+  saveUiPrefs({ exportFormat: val });
+  $('exportFormat').value = val;
+});
+
+$('devModeToggle').addEventListener('change', () => {
+  const enabled = $('devModeToggle').checked;
+  saveUiPrefs({ devMode: enabled });
+  $('devDiagnosticsSection').classList.toggle('hidden', !enabled);
+});
+
+[$('connectLocalBtn'), $('bannerConnectBtn'), $('settingsConnectBtn')].forEach((btn) => {
+  if (btn) btn.addEventListener('click', () => connectToLocalBackend({ userInitiated: true }));
 });
 
 function showError(message, showProgress = false) {
   $('errorBox').textContent = message;
   $('errorBox').classList.remove('hidden');
-  if (showProgress) $('progressPanel').classList.remove('hidden');
+  recordDeveloperLog(message);
+  if (!showProgress && !$('progressPanel').classList.contains('hidden')) {
+    $('progressPanel').classList.add('hidden');
+  }
 }
 
-[$('connectLocalBtn'), $('bannerConnectBtn')].forEach((btn) => {
-  if (btn) btn.addEventListener('click', () => connectToLocalBackend({ userInitiated: true }));
-});
-
-initConfig();
-routeFromHash();
+initApp();

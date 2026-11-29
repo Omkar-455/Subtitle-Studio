@@ -209,6 +209,28 @@ def test_pure_grapheme_transliteration_and_six_script_modes():
     assert resolve_script_mode("hindi_roman", "hi") == "hindi_roman"
     assert resolve_script_mode("hinglish", "hi") == "hinglish"
 
+    # Mixed-language and mixed-script modes preserve genuine spoken English tokens cleanly
+    mr_mix_in = _make_words("आज आपण एक important topic discuss करणार आहोत.")
+    mr_mix = apply_script_and_correction(mr_mix_in, script_mode="marathi_english", language="marathi_english")
+    assert [w.text for w in mr_mix] == ["आज", "आपण", "एक", "important", "topic", "discuss", "करणार", "आहोत."]
+
+    mr_rom_mix = apply_script_and_correction(mr_mix_in, script_mode="marathi_roman_mixed", language="marathi_english")
+    assert " ".join(w.text for w in mr_rom_mix) == "Aaj aapan ek important topic discuss karnaar aahot."
+
+    hi_mix_in = _make_words("आज हम एक important topic discuss करने वाले हैं।")
+    hi_mix = apply_script_and_correction(hi_mix_in, script_mode="hindi_english", language="hindi_english")
+    assert [w.text for w in hi_mix] == ["आज", "हम", "एक", "important", "topic", "discuss", "करने", "वाले", "हैं।"]
+
+    hi_rom_mix = apply_script_and_correction(hi_mix_in, script_mode="hinglish", language="hindi_english")
+    assert " ".join(w.text for w in hi_rom_mix) == "Aaj ham ek important topic discuss karne vaale hain."
+
+    assert resolve_script_mode("preserve_mixed", "mr") == "marathi_english"
+    assert resolve_script_mode("preserve_mixed", "hi") == "hindi_english"
+    assert resolve_script_mode("preserve_mixed", "en") == "english"
+    assert resolve_script_mode("preserve_mixed", "hinglish") == "hinglish"
+    assert resolve_primary_engine_id("auto_route", "marathi_english") == "indic_conformer"
+    assert resolve_primary_engine_id("auto_route", "hindi_english") == "whisper"
+
 
 def test_word_invariant_punctuation_restoration():
     words = _make_words("आज आपण एक important topic discuss करणार आहोत")
@@ -336,7 +358,23 @@ def test_api_health_config_no_terminology_and_resegment(tmp_path: Path, monkeypa
     assert "ct2_cuda_count" in health
 
     cfg = client.get("/api/config").json()
-    assert len(cfg["script_modes"]) == 6
+    for required_lang in ("auto", "marathi", "hindi", "english", "marathi_english", "hindi_english", "hinglish"):
+        assert required_lang in cfg["languages"]
+    for required_mode in (
+        "preserve_mixed",
+        "marathi_native",
+        "marathi_roman",
+        "marathi_english",
+        "marathi_roman_mixed",
+        "hindi_native",
+        "hindi_roman",
+        "hindi_english",
+        "english",
+        "hinglish",
+    ):
+        assert required_mode in cfg["script_modes"]
+    assert "marathi_english" in cfg["language_script_options"]
+    assert "hindi_english" in cfg["language_script_options"]
     assert "custom_vocab" not in cfg["settings"]
     assert "audio_enhancement" in cfg["settings"]
 
@@ -387,6 +425,34 @@ def test_api_health_config_no_terminology_and_resegment(tmp_path: Path, monkeypa
     roman_text = r_roman.json()["script_text"]
     assert not contains_devanagari(roman_text)
     assert roman_text == "Tumcha basic skincare aahe"
+
+    # Mixed-script resegment preserves English words + timestamps, and invalid script_mode fails 400
+    r_mix = client.post(
+        f"/api/jobs/{job_id}/resegment",
+        json={
+            "source_candidate": "merged",
+            "script_mode": "marathi_english",
+            "max_words_per_line": 4,
+            "enable_punctuation": False,
+        },
+    )
+    assert r_mix.status_code == 200
+    mix_body = r_mix.json()
+    assert mix_body["script_mode"] == "marathi_english"
+    assert mix_body["script_text"] == "तुमचं basic skincare आहे"
+    orig_starts = [w.start for w in indic_words]
+    reseg_starts = [w["start"] for seg in mix_body["segments"] for w in seg["words"]]
+    assert reseg_starts == orig_starts
+
+    r_bad_mode = client.post(
+        f"/api/jobs/{job_id}/resegment",
+        json={"source_candidate": "merged", "script_mode": "invalid_script_mode", "max_words_per_line": 4},
+    )
+    assert r_bad_mode.status_code == 400
+
+    # Job cancel endpoint marks queued jobs cancelled cleanly
+    cancel_resp = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancel_resp.status_code == 200
 
 
 def test_frontend_static_root_cors_and_security():
@@ -448,3 +514,40 @@ def test_frontend_static_root_cors_and_security():
     assert ok_hdr.status_code == 200
     assert ok_hdr.headers.get("access-control-allow-origin") == "https://subtitle-studio-sepia.vercel.app"
     assert ok_hdr.headers.get("access-control-allow-private-network") == "true"
+
+
+def test_redesigned_ui_jargon_removed_and_ids_consistent():
+    import re
+
+    html = (app_config.PUBLIC_DIR / "index.html").read_text(encoding="utf-8")
+    js = (app_config.STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    assert 'data-theme="light"' in html
+    before_dev = html.split('id="devDiagnosticsSection"')[0].lower()
+    forbidden = [
+        "local workspace",
+        "local transcription workspace",
+        "local gpu",
+        "processing pipeline",
+        "accuracy-first",
+        "ai4bharat",
+        "whisper comparison",
+        "asr engine",
+        "model comparison",
+        "accuracy note",
+        "local mvp 0.4",
+        "internal alignment",
+    ]
+    leaked = [label for label in forbidden if label in before_dev]
+    assert leaked == [], f"Unexpected AI jargon exposed in normal UI: {leaked}"
+
+    html_ids = re.findall(r'id="([^"]+)"', html)
+    assert len(html_ids) == len(set(html_ids)), "Duplicate HTML element IDs found"
+    for lang_val in ("auto", "marathi", "hindi", "english", "marathi_english", "hindi_english", "hinglish"):
+        assert f'value="{lang_val}"' in html, f"Missing spoken language option: {lang_val}"
+    for required_id in ("projectSort", "viewListBtn", "viewGridBtn", "projectsGridWrap", "cancelJobBtn", "progressFilename", "progressDuration"):
+        assert required_id in html_ids
+
+    js_refs = set(re.findall(r"""\$\(\s*['"]([^'"]+)['"]\s*\)""", js))
+    missing = sorted(js_refs - set(html_ids))
+    assert missing == [], f"Missing DOM IDs referenced by app.js: {missing}"

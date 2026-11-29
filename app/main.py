@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -75,6 +76,7 @@ from pydantic import BaseModel, Field
 from app.config import (
     ALLOWED_EXTENSIONS,
     EXPORTS_DIR,
+    LANGUAGE_SCRIPT_OPTIONS,
     PUBLIC_DIR,
     STATIC_DIR,
     STORAGE_DIR,
@@ -82,6 +84,7 @@ from app.config import (
     SUPPORTED_SCRIPT_MODES,
     UPLOADS_DIR,
     StudioSettings,
+    is_valid_script_mode,
     load_settings,
     save_settings,
     settings_from_overrides,
@@ -170,6 +173,8 @@ async def local_security_and_pna_middleware(request: Request, call_next: Any) ->
     ):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
 
 
@@ -179,6 +184,22 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 EXECUTOR = ThreadPoolExecutor(max_workers=1)
 JOBS: dict[str, dict[str, Any]] = {}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+_CANCEL_LOCK = threading.Lock()
+_CANCELLED_JOBS: set[str] = set()
+
+
+class _JobCancelledError(RuntimeError):
+    """Raised cleanly when user cancels an in-flight transcription job."""
+
+
+def _is_job_cancelled(job_id: str) -> bool:
+    with _CANCEL_LOCK:
+        return job_id in _CANCELLED_JOBS
+
+
+def _check_not_cancelled(job_id: str) -> None:
+    if _is_job_cancelled(job_id):
+        raise _JobCancelledError("Cancelled by user")
 
 
 def _save_job(job: dict[str, Any]) -> None:
@@ -277,6 +298,7 @@ def _run_transcription_job(
     )
 
     try:
+        _check_not_cancelled(job_id)
         job.update(status="processing", progress=5, message="Extracting 16kHz mono audio (FFmpeg)")
         _save_job(job)
 
@@ -285,6 +307,7 @@ def _run_transcription_job(
         diag.audio_extract_sec = time.perf_counter() - t0
         diag.audio_duration_sec = audio_duration
         diag.audio_cache_hit = cache_hit
+        _check_not_cancelled(job_id)
 
         # Optional audio quality analysis + non-destructive enhancement
         t_enh = time.perf_counter()
@@ -296,8 +319,10 @@ def _run_transcription_job(
         diag.audio_enhance_sec = time.perf_counter() - t_enh
         diag.audio_enhancement_applied = enh_strategy
         diag.audio_quality = quality_report.to_dict()
+        _check_not_cancelled(job_id)
 
         def on_progress(pct: float, msg: str) -> None:
+            _check_not_cancelled(job_id)
             job.update(progress=int(round(pct)), message=msg)
 
         # Auto language identification ONLY when user requested language == "auto"
@@ -321,6 +346,15 @@ def _run_transcription_job(
                         resolved_spoken_language = "english"
                 except Exception:
                     pass
+        _check_not_cancelled(job_id)
+
+        # Mixed Marathi+English uses dual-model evidence fusion automatically unless locked to a single engine.
+        is_mixed_marathi = resolved_spoken_language == "marathi_english" or (
+            resolved_spoken_language == "marathi"
+            and settings.script_mode in ("marathi_english", "marathi_roman_mixed", "preserve_mixed")
+        )
+        if settings.engine == "auto_route" and is_mixed_marathi:
+            run_comparison = True
 
         indic_result = None
         hinglish_result = None
@@ -332,7 +366,7 @@ def _run_transcription_job(
 
         if run_comparison:
             eff_lang = resolved_spoken_language if resolved_spoken_language != "auto" else "hindi"
-            if eff_lang == "marathi":
+            if eff_lang in ("marathi", "marathi_english"):
                 # Primary Marathi: AI4Bharat IndicConformer MR; Secondary: Whisper Large-v3 (no prompt)
                 ind_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "indic_conformer"}))
                 job.update(progress=18, message="Running AI4Bharat IndicConformer Marathi (candidate 1/2)")
@@ -349,38 +383,58 @@ def _run_transcription_job(
                     alignment_method=indic_result.alignment_method,
                     language="mr",
                 )
+                _check_not_cancelled(job_id)
 
-                whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
-                job.update(progress=58, message="Running Whisper Large-v3 (candidate 2/2)")
-                _save_job(job)
-                whisper_result = whi_eng.transcribe(
-                    asr_wav_path,
-                    language="marathi",
-                    script_mode=settings.script_mode,
-                    beam_size=settings.beam_size,
-                    vad_filter=settings.vad_filter,
-                    vad_min_silence_ms=settings.vad_min_silence_ms,
-                    vad_speech_pad_ms=settings.vad_speech_pad_ms,
-                    chunk_length_sec=settings.chunk_length_sec,
-                    progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Whisper] {msg}"),
-                )
-                whisper_words, _ = validate_and_repair_word_timings(
-                    whisper_result.words,
-                    audio_duration=audio_duration,
-                    alignment_method=whisper_result.alignment_method,
-                    language="mr",
-                )
+                try:
+                    whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
+                    job.update(progress=58, message="Running Whisper Large-v3 (candidate 2/2)")
+                    _save_job(job)
+                    whisper_result = whi_eng.transcribe(
+                        asr_wav_path,
+                        language="marathi",
+                        script_mode=settings.script_mode,
+                        beam_size=settings.beam_size,
+                        vad_filter=settings.vad_filter,
+                        vad_min_silence_ms=settings.vad_min_silence_ms,
+                        vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                        chunk_length_sec=settings.chunk_length_sec,
+                        progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Whisper] {msg}"),
+                    )
+                    whisper_words, _ = validate_and_repair_word_timings(
+                        whisper_result.words,
+                        audio_duration=audio_duration,
+                        alignment_method=whisper_result.alignment_method,
+                        language="mr",
+                    )
+                except _JobCancelledError:
+                    raise
+                except Exception as sec_exc:
+                    if not is_mixed_marathi or not indic_words:
+                        raise
+                    whisper_result = None
+                    whisper_words = []
+                    if align_report is not None:
+                        align_report.limitations.append(
+                            f"Secondary mixed-script English pass unavailable ({sec_exc}); retained primary IndicConformer transcript."
+                        )
+
                 primary_result = indic_result
-                diag.engine = f"compare (indic_conformer + {whisper_result.engine})"
-                diag.model_name = f"{indic_result.model_name} + {whisper_result.model_name}"
+                if whisper_result is not None:
+                    diag.engine = f"compare (indic_conformer + {whisper_result.engine})"
+                    diag.model_name = f"{indic_result.model_name} + {whisper_result.model_name}"
+                    diag.model_load_sec = indic_result.model_load_sec + whisper_result.model_load_sec
+                    diag.transcribe_sec = indic_result.transcribe_sec + whisper_result.transcribe_sec
+                else:
+                    diag.engine = indic_result.engine
+                    diag.model_name = indic_result.model_name
+                    diag.model_load_sec = indic_result.model_load_sec
+                    diag.transcribe_sec = indic_result.transcribe_sec
                 diag.device = indic_result.device
                 diag.provider = str((indic_result.metadata or {}).get("onnx_provider") or indic_result.device)
                 diag.compute_type = indic_result.compute_type
-                diag.model_load_sec = indic_result.model_load_sec + whisper_result.model_load_sec
-                diag.transcribe_sec = indic_result.transcribe_sec + whisper_result.transcribe_sec
                 diag.alignment_method = indic_result.alignment_method
             else:
-                # Hindi / Hinglish / English comparison: Whisper Large-v3 + Hinglish-Apex (CT2)
+                # Hindi / Hindi+English / Hinglish / English comparison: Whisper Large-v3 + Hinglish-Apex (CT2)
                 whi_lang = "english" if eff_lang == "english" else "hindi"
                 whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
                 job.update(progress=18, message=f"Running Whisper Large-v3 ({whi_lang}) candidate 1/2")
@@ -402,6 +456,7 @@ def _run_transcription_job(
                     alignment_method=whisper_result.alignment_method,
                     language=whisper_result.language or whi_lang,
                 )
+                _check_not_cancelled(job_id)
 
                 hin_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "hinglish_apex"}))
                 job.update(progress=58, message="Running Hinglish-Apex (CT2) candidate 2/2")
@@ -441,8 +496,14 @@ def _run_transcription_job(
         else:
             # Explicit or Auto-Routed single-primary engine
             target_engine_id = resolve_primary_engine_id(settings.engine, resolved_spoken_language)
+            if settings.engine == "auto_route" and resolved_spoken_language == "hinglish" and settings.script_mode == "hindi_english":
+                target_engine_id = "whisper"
             run_lang = resolved_spoken_language
-            if target_engine_id == "indic_conformer" and run_lang not in ("marathi", "mr", "hindi", "hi"):
+            if target_engine_id == "whisper" and run_lang == "hindi_english":
+                run_lang = "hindi"
+            elif target_engine_id == "whisper" and run_lang == "marathi_english":
+                run_lang = "marathi"
+            elif target_engine_id == "indic_conformer" and run_lang not in ("marathi", "mr", "marathi_english", "hindi", "hi", "hindi_english"):
                 run_lang = "marathi"
 
             eng_settings = settings.model_copy(update={"engine": target_engine_id})
@@ -541,6 +602,7 @@ def _run_transcription_job(
                 source_candidate = "whisper"
 
         # Phase 2: Optional Acoustic Forced Alignment via MMS_FA when audio has speech signal
+        _check_not_cancelled(job_id)
         eff_lang_code = primary_result.language or auto_detected_lang or resolved_spoken_language
         needs_forced_align = (
             settings.enable_forced_alignment
@@ -572,6 +634,7 @@ def _run_transcription_job(
             diag.alignment_limitations = list(align_report.limitations)
 
         # Phase 3: Optional Local Punctuation Restoration (word-invariant)
+        _check_not_cancelled(job_id)
         job.update(progress=88, message="Restoring punctuation & syntactic boundaries")
         t_punct = time.perf_counter()
         try:
@@ -585,9 +648,9 @@ def _run_transcription_job(
         diag.punctuation_sec = time.perf_counter() - t_punct
         diag.punctuation_model = punct_report.model_name if punct_report.applied else punct_report.provider
 
-        # Phase 4: Script Conversion (6 modes, zero word substitution)
+        # Phase 4: Script Conversion (preserving mixed-language English tokens)
         t_script = time.perf_counter()
-        resolved_script = resolve_script_mode(settings.script_mode, eff_lang_code)
+        resolved_script = resolve_script_mode(settings.script_mode, language if language in ("marathi_english", "hindi_english") else eff_lang_code)
         script_words = apply_script_and_correction(
             punct_words,
             script_mode=resolved_script,
@@ -660,6 +723,7 @@ def _run_transcription_job(
         )
         (EXPORTS_DIR / f"{job_id}.srt").write_text(make_srt(segments_out), encoding="utf-8-sig")
 
+        _check_not_cancelled(job_id)
         if project_id:
             save_project_transcription_result(project_id, result=result, status="completed")
 
@@ -668,6 +732,19 @@ def _run_transcription_job(
             progress=100,
             message="Transcription complete",
             result=result,
+        )
+        _save_job(job)
+        cleanup_cache(cache_dir=cache_dir)
+    except _JobCancelledError:
+        diag.total_sec = time.perf_counter() - t_total_start
+        diag.gpu_after = query_gpu_telemetry()
+        if project_id:
+            save_project_transcription_result(project_id, result=None, status="cancelled", error_message="Cancelled by user")
+        job.update(
+            status="cancelled",
+            progress=0,
+            message="Cancelled by user",
+            diagnostics=diag.to_dict(),
         )
         _save_job(job)
         cleanup_cache(cache_dir=cache_dir)
@@ -715,12 +792,15 @@ def get_config() -> dict[str, Any]:
         "settings": settings.model_dump(),
         "languages": list(SUPPORTED_LANGUAGES.keys()),
         "script_modes": list(SUPPORTED_SCRIPT_MODES),
+        "language_script_options": LANGUAGE_SCRIPT_OPTIONS,
         "engines": ENGINE_CATALOG,
     }
 
 
 @app.post("/api/config")
 def update_config(payload: StudioSettings) -> dict[str, Any]:
+    if payload.script_mode and not is_valid_script_mode(payload.script_mode):
+        raise HTTPException(400, f"Unsupported script_mode: {payload.script_mode}")
     saved = save_settings(payload)
     return {"settings": saved.model_dump()}
 
@@ -748,6 +828,8 @@ async def transcribe(
         raise HTTPException(400, "Unsupported file type. Upload a video or audio file.")
     if language not in SUPPORTED_LANGUAGES:
         raise HTTPException(400, "Unsupported language selection.")
+    if script_mode is not None and not is_valid_script_mode(script_mode):
+        raise HTTPException(400, f"Unsupported script_mode: {script_mode}")
 
     settings = settings_from_overrides(
         engine=engine,
@@ -807,6 +889,27 @@ async def transcribe(
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict[str, Any]:
     return _load_job(job_id)
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict[str, Any]:
+    job = _load_job(job_id)
+    with _CANCEL_LOCK:
+        _CANCELLED_JOBS.add(job_id)
+    if job.get("status") in ("queued", "processing"):
+        job.update(status="cancelled", message="Cancelled by user")
+        _save_job(job)
+        if job.get("project_id"):
+            try:
+                save_project_transcription_result(
+                    str(job["project_id"]),
+                    result=None,
+                    status="cancelled",
+                    error_message="Cancelled by user",
+                )
+            except Exception:
+                pass
+    return {"status": job.get("status"), "job_id": job_id}
 
 
 def _apply_resegment_to_result(
@@ -910,6 +1013,8 @@ def _apply_resegment_to_result(
 @app.post("/api/jobs/{job_id}/resegment")
 def resegment_job(job_id: str, payload: ResegmentRequest) -> dict[str, Any]:
     """Switch candidate, script mode, or syntactic cue segmentation without re-running ASR."""
+    if payload.script_mode and not is_valid_script_mode(payload.script_mode):
+        raise HTTPException(400, f"Unsupported script_mode: {payload.script_mode}")
     job = _load_job(job_id)
     result = job.get("result")
     if not result:
@@ -994,6 +1099,8 @@ async def api_create_project(
         raise HTTPException(400, "Unsupported file type. Upload a video or audio file.")
     if language not in SUPPORTED_LANGUAGES:
         raise HTTPException(400, "Unsupported language selection.")
+    if script_mode is not None and not is_valid_script_mode(script_mode):
+        raise HTTPException(400, f"Unsupported script_mode: {script_mode}")
 
     safe_name = Path(file.filename or "upload").name
     settings = settings_from_overrides(script_mode=script_mode)
@@ -1054,6 +1161,8 @@ def api_save_project(project_id: str, payload: SaveProjectRequest) -> dict[str, 
 
 @app.post("/api/projects/{project_id}/resegment")
 def api_resegment_project(project_id: str, payload: ResegmentRequest) -> dict[str, Any]:
+    if payload.script_mode and not is_valid_script_mode(payload.script_mode):
+        raise HTTPException(400, f"Unsupported script_mode: {payload.script_mode}")
     try:
         proj = open_project(project_id, touch=False)
     except ValueError as exc:
