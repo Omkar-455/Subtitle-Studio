@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import gc
 import threading
-from pathlib import Path
 from typing import Any
 
 from app.config import MODELS_DIR, StudioSettings
@@ -121,7 +120,7 @@ class EngineRegistry:
                         model_size=model_ref,
                         device=settings.device,
                         compute_type=settings.compute_type,
-                        forced_language_code="hi",
+                        forced_language_code="en",
                     )
                 return self._whisper_cache[key]
 

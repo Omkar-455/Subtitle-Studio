@@ -6,10 +6,9 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any
 
-from app.config import MODELS_DIR
+from app.config import MODELS_DIR, configure_cuda_dll_paths
 from app.models.base import WordTiming
 
 logger = logging.getLogger(__name__)
@@ -74,6 +73,7 @@ def _load_pcs_model() -> Any | None:
             _PUNCT_LOAD_ERROR = f"Local punctuation model not found in {_PCS_DIR}"
             return None
         try:
+            configure_cuda_dll_paths()
             import onnxruntime as ort
             from punctuators.models.punc_cap_seg_model import PunctCapSegConfigONNX, PunctCapSegModelONNX
 

@@ -1,19 +1,23 @@
 from __future__ import annotations
 
-import json
 import os
+import re
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
+
+from app.config import MODELS_DIR, configure_cuda_dll_paths
+
+configure_cuda_dll_paths()
 
 import numpy as np
 import onnx_asr
 import onnxruntime as ort
 from huggingface_hub import snapshot_download
 
-from app.config import MODELS_DIR
 from app.models.base import ASREngine, ProgressCallback, RawSegment, TranscriptionResult, WordTiming
 from app.services.audio import deduplicate_overlap_words, split_wav_into_chunks, wav_duration
 
@@ -161,7 +165,6 @@ def _decode_ctc_with_frame_spans(
         tok_probs.append(float(np.exp(max_lp)))
         i = j + 1
 
-    import re
     raw_text = re.sub(asr_core.DECODE_SPACE_PATTERN, lambda x: " " if x.group(1) else "", "".join(tokens)).strip()
     words = ctc_tokens_to_words(
         tokens,
@@ -230,7 +233,9 @@ class IndicConformerEngine(ASREngine):
             if not (local_dir / "vocab.txt").exists() or not any((local_dir / f).exists() for f in ("model.onnx", "model.int8.onnx")):
                 snapshot_download(repo, local_dir=str(local_dir), allow_patterns=patterns)
 
-            use_fp32 = use_cuda and (local_dir / "model.onnx").exists()
+            has_fp32 = (local_dir / "model.onnx").exists()
+            has_int8 = (local_dir / "model.int8.onnx").exists()
+            use_fp32 = (use_cuda and has_fp32) or (not has_int8 and has_fp32)
             quant = None if use_fp32 else "int8"
             if use_cuda and use_fp32:
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
@@ -249,6 +254,8 @@ class IndicConformerEngine(ASREngine):
             so = ort.SessionOptions()
             so.enable_mem_pattern = False
             so.enable_cpu_mem_arena = False
+            if not (use_cuda and use_fp32):
+                so.intra_op_num_threads = min(6, max(1, (os.cpu_count() or 4) // 2))
 
             adapter = onnx_asr.load_model(
                 "nemo-conformer-ctc",
@@ -339,8 +346,23 @@ class IndicConformerEngine(ASREngine):
                     )
 
         transcribe_sec = time.perf_counter() - t0
+        lang_code = "mr" if language in ("marathi", "mr", "marathi_english") else "hi"
+        annotated_words: list[WordTiming] = []
+        for w in all_words:
+            has_dev = bool(re.search(r"[\u0900-\u097F]", w.text))
+            is_lat = bool(re.search(r"[A-Za-z]", w.text)) and not has_dev
+            annotated_words.append(
+                replace(
+                    w,
+                    raw_text=w.raw_text if w.raw_text is not None else w.text,
+                    spoken_language="en" if is_lat else lang_code,
+                    output_script="Latin" if is_lat else "Devanagari",
+                    source_model="indic_conformer",
+                    review_status="verified",
+                )
+            )
+        all_words = annotated_words
         raw_text = " ".join(w.text for w in all_words).strip()
-        lang_code = "mr" if language in ("marathi", "mr") else "hi"
 
         limitations = [
             f"IndicConformer outputs native Devanagari without native punctuation; CTC token frames quantized at {int(round(frame_step_sec * 1000))}ms.",

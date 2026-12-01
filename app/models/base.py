@@ -19,6 +19,11 @@ class WordTiming:
     raw_end: float | None = None
     correction_reason: str | None = None
     is_estimated: bool = False
+    spoken_language: str | None = None
+    output_script: str | None = None
+    raw_text: str | None = None
+    source_model: str | None = None
+    review_status: str = "verified"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -28,6 +33,7 @@ class WordTiming:
             "probability": round(float(self.probability), 4) if self.probability is not None else None,
             "source": self.source,
             "is_estimated": bool(self.is_estimated),
+            "review_status": self.review_status,
         }
         if self.raw_start is not None:
             payload["raw_start"] = round(float(self.raw_start), 3)
@@ -35,6 +41,14 @@ class WordTiming:
             payload["raw_end"] = round(float(self.raw_end), 3)
         if self.correction_reason:
             payload["correction_reason"] = self.correction_reason
+        if self.spoken_language:
+            payload["spoken_language"] = self.spoken_language
+        if self.output_script:
+            payload["output_script"] = self.output_script
+        if self.raw_text is not None:
+            payload["raw_text"] = self.raw_text
+        if self.source_model:
+            payload["source_model"] = self.source_model
         return payload
 
 

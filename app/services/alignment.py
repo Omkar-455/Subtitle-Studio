@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from app.config import MODELS_DIR
 from app.models.base import WordTiming
+from app.services.diagnostics import query_system_hardware
 from app.services.script_processor import contains_devanagari, devanagari_word_to_roman
 
 logger = logging.getLogger(__name__)
@@ -86,10 +87,16 @@ def _load_mms_aligner() -> tuple[Any, Any, Any, dict[str, int]] | None:
     with _MMS_LOCK:
         if _MMS_BUNDLE_CACHE is not None:
             return _MMS_BUNDLE_CACHE
+        hw = query_system_hardware()
+        avail_commit = hw.get("commit_available_gb")
+        if avail_commit is not None and avail_commit < 2.2:
+            logger.warning("Skipping MMS_FA forced aligner: low available commit memory (%.2f GB)", avail_commit)
+            return None
         try:
-            import os
+            import torch
             import torchaudio
 
+            torch.set_num_threads(min(6, max(1, (os.cpu_count() or 4) // 2)))
             os.environ.setdefault("TORCH_HOME", str(MODELS_DIR / "torch"))
             bundle = torchaudio.pipelines.MMS_FA
             model = bundle.get_model()
@@ -153,16 +160,10 @@ def align_words_acoustically(
             return words, "fallback_original", ["No alignable phonetic tokens for MMS_FA."]
 
         out = [
-            WordTiming(
-                start=w.start,
-                end=w.end,
-                text=w.text,
-                probability=w.probability,
-                source=w.source,
+            replace(
+                w,
                 raw_start=w.raw_start if w.raw_start is not None else w.start,
                 raw_end=w.raw_end if w.raw_end is not None else w.end,
-                correction_reason=w.correction_reason,
-                is_estimated=w.is_estimated,
             )
             for w in words
         ]
@@ -246,16 +247,14 @@ def validate_and_repair_word_timings(
         start = max(0.0, orig_s)
         end = max(0.0, orig_e)
         cleaned.append(
-            WordTiming(
+            replace(
+                raw,
                 start=start,
                 end=end,
                 text=text,
-                probability=raw.probability,
-                source=raw.source,
                 raw_start=raw.raw_start if raw.raw_start is not None else orig_s,
                 raw_end=raw.raw_end if raw.raw_end is not None else orig_e,
-                correction_reason=raw.correction_reason,
-                is_estimated=raw.is_estimated or (raw.source in ("estimated_segment_only", "segment_unaligned", "ctc_frame")),
+                is_estimated=raw.is_estimated or (raw.source in ("estimated_segment_only", "segment_unaligned")),
             )
         )
 

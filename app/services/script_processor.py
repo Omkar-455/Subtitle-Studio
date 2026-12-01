@@ -325,8 +325,16 @@ def apply_script_and_correction(
             txt = txt.replace("।", ".").replace("॥", ".")
             if sentence_start and txt and txt[0].isalpha() and txt[0].islower():
                 txt = txt[0].upper() + txt[1:]
-
-        processed.append(replace(w, text=txt))
+            processed.append(
+                replace(
+                    w,
+                    text=txt,
+                    raw_text=w.raw_text if w.raw_text is not None else w.text,
+                    output_script="Latin",
+                )
+            )
+        else:
+            processed.append(replace(w, text=txt))
         sentence_start = txt.rstrip("\"'”’)]").endswith((".", "?", "!", "।"))
 
     return processed

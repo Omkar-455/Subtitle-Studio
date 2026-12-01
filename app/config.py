@@ -1,11 +1,46 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+_CUDA_DLLS_CONFIGURED = False
+
+
+def configure_cuda_dll_paths() -> None:
+    """Register bundled CTranslate2 / NVIDIA CUDA 12 / cuDNN 9 / cuFFT DLL directories on Windows."""
+    global _CUDA_DLLS_CONFIGURED
+    if _CUDA_DLLS_CONFIGURED or os.name != "nt":
+        return
+    _CUDA_DLLS_CONFIGURED = True
+    try:
+        spec = importlib.util.find_spec("ctranslate2")
+        if not spec or not spec.origin:
+            return
+        ct2_dir = Path(spec.origin).parent
+        sp_dir = ct2_dir.parent
+        dll_dirs = [ct2_dir]
+        nvidia_dir = sp_dir / "nvidia"
+        if nvidia_dir.exists():
+            dll_dirs.extend(p / "bin" for p in nvidia_dir.iterdir() if (p / "bin").exists())
+        existing = [str(d) for d in dll_dirs if d.exists()]
+        for d in existing:
+            try:
+                os.add_dll_directory(d)
+            except OSError:
+                pass
+        if existing:
+            cur_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = os.pathsep.join(existing) + (os.pathsep + cur_path if cur_path else "")
+    except Exception:
+        pass
+
+
+configure_cuda_dll_paths()
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "app"
@@ -117,7 +152,7 @@ class StudioSettings(BaseModel):
             "int8_float16" if os.getenv("WHISPER_DEVICE", "cuda") == "cuda" else "int8",
         )
     )
-    beam_size: int = Field(default=5, ge=1, le=10)
+    beam_size: int = Field(default=2, ge=1, le=10)
     vad_filter: bool = True
     vad_min_silence_ms: int = Field(default=550, ge=100, le=5000)
     vad_speech_pad_ms: int = Field(default=600, ge=0, le=2000)

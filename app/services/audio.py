@@ -211,7 +211,9 @@ def analyze_audio_quality(wav_path: Path) -> AudioQualityReport:
     est_snr = max(0.0, speech_db - noise_db)
 
     is_noisy = est_snr < 16.0
-    is_quiet = rms_dbfs < -25.0
+    # Normal conversational reels (-29 to -24 dBFS) degrade under dynamic loudnorm attack compression;
+    # reserve auto loudnorm for genuinely quiet recordings (< -30 dBFS).
+    is_quiet = rms_dbfs < -30.0
     has_clipping = clipped > 0 or peak_dbfs > -0.2
 
     if is_noisy:

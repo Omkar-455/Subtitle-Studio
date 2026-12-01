@@ -90,12 +90,11 @@ from app.config import (
     settings_from_overrides,
 )
 from app.models.base import WordTiming
-from app.models.indic_conformer import INDIC_CONFORMER_REPOS
 from app.models.registry import ENGINE_CATALOG, REGISTRY, resolve_primary_engine_id
 from app.services.alignment import align_words_acoustically, unload_mms_aligner, validate_and_repair_word_timings
 from app.services.audio import cleanup_cache, enhance_audio_wav, extract_mono_wav
 from app.services.comparison import compare_and_merge_candidates
-from app.services.diagnostics import ProcessingDiagnostics, query_gpu_telemetry
+from app.services.diagnostics import ProcessingDiagnostics, query_gpu_telemetry, query_system_hardware
 from app.services.exporter import make_ass, make_srt, make_vtt
 from app.services.projects import (
     ProjectDeletionError,
@@ -263,6 +262,11 @@ def _deserialize_words(items: list[dict[str, Any]]) -> list[WordTiming]:
             raw_end=w.get("raw_end"),
             correction_reason=w.get("correction_reason"),
             is_estimated=bool(w.get("is_estimated", False)),
+            spoken_language=w.get("spoken_language"),
+            output_script=w.get("output_script"),
+            raw_text=w.get("raw_text"),
+            source_model=w.get("source_model"),
+            review_status=str(w.get("review_status", "verified")),
         )
         for w in items
     ]
@@ -287,6 +291,8 @@ def _run_transcription_job(
     t_total_start = time.perf_counter()
     run_comparison = settings.engine == "compare" or settings.compare_models
 
+    hw_before = query_system_hardware()
+    gpu_before = query_gpu_telemetry()
     diag = ProcessingDiagnostics(
         engine=settings.engine,
         model_name=settings.whisper_model,
@@ -294,7 +300,10 @@ def _run_transcription_job(
         device=settings.device,
         beam_size=settings.beam_size,
         vad_filter=settings.vad_filter,
-        gpu_before=query_gpu_telemetry(),
+        gpu_before=gpu_before,
+        peak_vram_mb=int(gpu_before.get("memory_used_mb") or 0) if isinstance(gpu_before, dict) else 0,
+        peak_ram_mb=float(hw_before.get("process_peak_ws_mb") or 0.0),
+        hardware=hw_before,
     )
 
     try:
@@ -348,12 +357,17 @@ def _run_transcription_job(
                     pass
         _check_not_cancelled(job_id)
 
-        # Mixed Marathi+English uses dual-model evidence fusion automatically unless locked to a single engine.
+        # Mixed Marathi+English and Hindi+English use cross-model acoustic English verification
+        # automatically unless the caller locked a single engine.
         is_mixed_marathi = resolved_spoken_language == "marathi_english" or (
             resolved_spoken_language == "marathi"
             and settings.script_mode in ("marathi_english", "marathi_roman_mixed", "preserve_mixed")
         )
-        if settings.engine == "auto_route" and is_mixed_marathi:
+        is_mixed_hindi = resolved_spoken_language == "hindi_english" or (
+            resolved_spoken_language == "hindi"
+            and settings.script_mode in ("hindi_english", "preserve_mixed")
+        )
+        if settings.engine == "auto_route" and (is_mixed_marathi or is_mixed_hindi):
             run_comparison = True
 
         indic_result = None
@@ -362,12 +376,13 @@ def _run_transcription_job(
         indic_words: list[WordTiming] = []
         hinglish_words: list[WordTiming] = []
         whisper_words: list[WordTiming] = []
+        validator_words: list[WordTiming] = []
         align_report = None
 
         if run_comparison:
             eff_lang = resolved_spoken_language if resolved_spoken_language != "auto" else "hindi"
             if eff_lang in ("marathi", "marathi_english"):
-                # Primary Marathi: AI4Bharat IndicConformer MR; Secondary: Whisper Large-v3 (no prompt)
+                # Primary Marathi: AI4Bharat IndicConformer MR; Secondary: Whisper Large-v3 (bilingual auto + EN validator)
                 ind_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "indic_conformer"}))
                 job.update(progress=18, message="Running AI4Bharat IndicConformer Marathi (candidate 1/2)")
                 _save_job(job)
@@ -391,14 +406,14 @@ def _run_transcription_job(
                     _save_job(job)
                     whisper_result = whi_eng.transcribe(
                         asr_wav_path,
-                        language="marathi",
+                        language="auto" if is_mixed_marathi else "marathi",
                         script_mode=settings.script_mode,
                         beam_size=settings.beam_size,
                         vad_filter=settings.vad_filter,
                         vad_min_silence_ms=settings.vad_min_silence_ms,
                         vad_speech_pad_ms=settings.vad_speech_pad_ms,
                         chunk_length_sec=settings.chunk_length_sec,
-                        progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Whisper] {msg}"),
+                        progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.35, f"[Whisper] {msg}"),
                     )
                     whisper_words, _ = validate_and_repair_word_timings(
                         whisper_result.words,
@@ -406,6 +421,13 @@ def _run_transcription_job(
                         alignment_method=whisper_result.alignment_method,
                         language="mr",
                     )
+                    if is_mixed_marathi and hasattr(whi_eng, "transcribe_english_validator"):
+                        validator_words = whi_eng.transcribe_english_validator(
+                            asr_wav_path,
+                            vad_filter=settings.vad_filter,
+                            vad_min_silence_ms=settings.vad_min_silence_ms,
+                            vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                        )
                 except _JobCancelledError:
                     raise
                 except Exception as sec_exc:
@@ -413,6 +435,7 @@ def _run_transcription_job(
                         raise
                     whisper_result = None
                     whisper_words = []
+                    validator_words = []
                     if align_report is not None:
                         align_report.limitations.append(
                             f"Secondary mixed-script English pass unavailable ({sec_exc}); retained primary IndicConformer transcript."
@@ -434,7 +457,7 @@ def _run_transcription_job(
                 diag.compute_type = indic_result.compute_type
                 diag.alignment_method = indic_result.alignment_method
             else:
-                # Hindi / Hindi+English / Hinglish / English comparison: Whisper Large-v3 + Hinglish-Apex (CT2)
+                # Hindi / Hindi+English / Hinglish / English comparison: Whisper Large-v3 + EN validator + optional Hinglish-Apex
                 whi_lang = "english" if eff_lang == "english" else "hindi"
                 whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
                 job.update(progress=18, message=f"Running Whisper Large-v3 ({whi_lang}) candidate 1/2")
@@ -456,42 +479,62 @@ def _run_transcription_job(
                     alignment_method=whisper_result.alignment_method,
                     language=whisper_result.language or whi_lang,
                 )
+                if is_mixed_hindi and hasattr(whi_eng, "transcribe_english_validator"):
+                    try:
+                        validator_words = whi_eng.transcribe_english_validator(
+                            asr_wav_path,
+                            vad_filter=settings.vad_filter,
+                            vad_min_silence_ms=settings.vad_min_silence_ms,
+                            vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                        )
+                    except Exception:
+                        validator_words = []
                 _check_not_cancelled(job_id)
 
-                hin_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "hinglish_apex"}))
-                job.update(progress=58, message="Running Hinglish-Apex (CT2) candidate 2/2")
-                _save_job(job)
-                hinglish_result = hin_eng.transcribe(
-                    asr_wav_path,
-                    language="hinglish",
-                    script_mode=settings.script_mode,
-                    beam_size=settings.beam_size,
-                    vad_filter=settings.vad_filter,
-                    vad_min_silence_ms=settings.vad_min_silence_ms,
-                    vad_speech_pad_ms=settings.vad_speech_pad_ms,
-                    chunk_length_sec=settings.chunk_length_sec,
-                    progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Hinglish-Apex] {msg}"),
+                run_hinglish_cand = (
+                    eff_lang == "hinglish"
+                    or settings.engine == "compare"
+                    or settings.compare_models
                 )
-                hinglish_words, align_hin = validate_and_repair_word_timings(
-                    hinglish_result.words,
-                    audio_duration=audio_duration,
-                    alignment_method=hinglish_result.alignment_method,
-                    language="hi",
-                )
+                if run_hinglish_cand:
+                    hin_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "hinglish_apex"}))
+                    job.update(progress=58, message="Running Hinglish-Apex (CT2) candidate 2/2")
+                    _save_job(job)
+                    hinglish_result = hin_eng.transcribe(
+                        asr_wav_path,
+                        language="hinglish",
+                        script_mode=settings.script_mode,
+                        beam_size=settings.beam_size,
+                        vad_filter=settings.vad_filter,
+                        vad_min_silence_ms=settings.vad_min_silence_ms,
+                        vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                        chunk_length_sec=settings.chunk_length_sec,
+                        progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.4, f"[Hinglish-Apex] {msg}"),
+                    )
+                    hinglish_words, align_hin = validate_and_repair_word_timings(
+                        hinglish_result.words,
+                        audio_duration=audio_duration,
+                        alignment_method=hinglish_result.alignment_method,
+                        language="hi",
+                    )
 
-                if eff_lang == "hinglish":
+                if eff_lang == "hinglish" and hinglish_result is not None:
                     primary_result = hinglish_result
                     align_report = align_hin
                 else:
                     primary_result = whisper_result
 
                 diag.engine = f"compare ({primary_result.engine})"
-                diag.model_name = f"{whisper_result.model_name} + {hinglish_result.model_name}"
+                diag.model_name = (
+                    f"{whisper_result.model_name} + {hinglish_result.model_name}"
+                    if hinglish_result is not None
+                    else f"{whisper_result.model_name} (mixed-script validated)"
+                )
                 diag.device = primary_result.device
                 diag.provider = "CTranslate2 CUDA" if primary_result.device == "cuda" else "CTranslate2 CPU"
                 diag.compute_type = primary_result.compute_type
-                diag.model_load_sec = whisper_result.model_load_sec + hinglish_result.model_load_sec
-                diag.transcribe_sec = whisper_result.transcribe_sec + hinglish_result.transcribe_sec
+                diag.model_load_sec = whisper_result.model_load_sec + (hinglish_result.model_load_sec if hinglish_result else 0.0)
+                diag.transcribe_sec = whisper_result.transcribe_sec + (hinglish_result.transcribe_sec if hinglish_result else 0.0)
                 diag.alignment_method = primary_result.alignment_method
         else:
             # Explicit or Auto-Routed single-primary engine
@@ -567,18 +610,26 @@ def _run_transcription_job(
                 whisper_words,
                 secondary_is_all_roman=False,
                 adopt_secondary_latin=True,
+                english_validator_words=validator_words or None,
+                primary_language="mr",
+                primary_model_name="indic_conformer",
+                secondary_model_name="whisper",
+                validator_model_name="whisper_en_validator",
             )
             merged_words = comp_res.merged_words
             comparison_data = comp_res.to_dict()
             source_candidate = "merged"
             comparison_mode = "marathi_indic_whisper"
-        elif whisper_words and hinglish_words:
-            if resolved_spoken_language == "hinglish":
+        elif whisper_words and (hinglish_words or validator_words):
+            if resolved_spoken_language == "hinglish" and hinglish_words:
                 comp_res = compare_and_merge_candidates(
                     hinglish_words,
                     whisper_words,
                     secondary_is_all_roman=False,
                     adopt_secondary_latin=False,
+                    primary_language="hi",
+                    primary_model_name="hinglish_apex",
+                    secondary_model_name="whisper",
                 )
                 source_candidate = "hinglish_apex"
             else:
@@ -586,12 +637,17 @@ def _run_transcription_job(
                     whisper_words,
                     hinglish_words,
                     secondary_is_all_roman=True,
-                    adopt_secondary_latin=False,
+                    adopt_secondary_latin=bool(is_mixed_hindi and validator_words),
+                    english_validator_words=validator_words or None,
+                    primary_language="hi",
+                    primary_model_name="whisper",
+                    secondary_model_name="hinglish_apex",
+                    validator_model_name="whisper_en_validator",
                 )
-                source_candidate = "whisper"
+                source_candidate = "merged" if comp_res.secondary_evidence_count > 0 else "whisper"
             merged_words = comp_res.merged_words
             comparison_data = comp_res.to_dict()
-            comparison_mode = "hindi_hinglish"
+            comparison_mode = "hindi_hinglish" if hinglish_words else "hindi_english_validated"
         else:
             merged_words = indic_words or hinglish_words or whisper_words
             if indic_words:
@@ -601,14 +657,14 @@ def _run_transcription_job(
             else:
                 source_candidate = "whisper"
 
-        # Phase 2: Optional Acoustic Forced Alignment via MMS_FA when audio has speech signal
+        # Phase 2: Optional Acoustic Forced Alignment via MMS_FA ONLY when words lack acoustic frame/DTW timings
         _check_not_cancelled(job_id)
         eff_lang_code = primary_result.language or auto_detected_lang or resolved_spoken_language
         needs_forced_align = (
             settings.enable_forced_alignment
             and quality_report.speech_level_dbfs > -62.0
             and bool(merged_words)
-            and any(w.source in ("ctc_frame", "segment_unaligned", "estimated_segment_only") for w in merged_words)
+            and any(w.is_estimated or w.source in ("segment_unaligned", "estimated_segment_only") for w in merged_words)
         )
         if needs_forced_align:
             REGISTRY.unload_all()
@@ -679,7 +735,18 @@ def _run_transcription_job(
         diag.word_count = len(script_words)
         diag.cue_count = len(cues)
         diag.audio_coverage_ratio = _word_audio_coverage(script_words, audio_duration)
-        diag.gpu_after = query_gpu_telemetry()
+        gpu_after = query_gpu_telemetry()
+        hw_after = query_system_hardware()
+        diag.gpu_after = gpu_after
+        diag.hardware = hw_after
+        diag.peak_ram_mb = max(
+            diag.peak_ram_mb,
+            float(hw_after.get("process_peak_ws_mb") or 0.0),
+        )
+        diag.peak_vram_mb = max(
+            diag.peak_vram_mb,
+            int(gpu_after.get("memory_used_mb") or 0) if isinstance(gpu_after, dict) else 0,
+        )
         diag.total_sec = time.perf_counter() - t_total_start
 
         segments_out = [c.to_dict() for c in cues]
@@ -710,6 +777,7 @@ def _run_transcription_job(
             "indic_raw_words": [w.to_dict() for w in indic_words] if indic_words else None,
             "hinglish_raw_words": [w.to_dict() for w in hinglish_words] if hinglish_words else None,
             "whisper_raw_words": [w.to_dict() for w in whisper_words] if whisper_words else None,
+            "english_validator_words": [w.to_dict() for w in validator_words] if validator_words else None,
             "comparison": comparison_data,
             "punctuation_report": punct_report.to_dict(),
             "audio_quality": quality_report.to_dict(),
@@ -921,6 +989,7 @@ def _apply_resegment_to_result(
     indic_items = result.get("indic_raw_words")
     hinglish_items = result.get("hinglish_raw_words")
     whisper_items = result.get("whisper_raw_words")
+    validator_items = result.get("english_validator_words")
     lang = result.get("language") or result.get("requested_language")
 
     reseg_disagreements: list[dict[str, Any]] = []
@@ -938,16 +1007,26 @@ def _apply_resegment_to_result(
             _deserialize_words(whisper_items),
             secondary_is_all_roman=False,
             adopt_secondary_latin=True,
+            english_validator_words=_deserialize_words(validator_items) if validator_items else None,
+            primary_language="mr",
+            primary_model_name="indic_conformer",
+            secondary_model_name="whisper",
+            validator_model_name="whisper_en_validator",
         )
         chosen_words = comp.merged_words
         reseg_disagreements = [d.to_dict() for d in comp.disagreements]
         reseg_transfers = [t.to_dict() for t in comp.evidence_transfers]
-    elif whisper_items and hinglish_items:
+    elif whisper_items and (hinglish_items or validator_items):
         comp = compare_and_merge_candidates(
             _deserialize_words(whisper_items),
-            _deserialize_words(hinglish_items),
-            secondary_is_all_roman=True,
-            adopt_secondary_latin=False,
+            _deserialize_words(hinglish_items) if hinglish_items else [],
+            secondary_is_all_roman=bool(hinglish_items),
+            adopt_secondary_latin=bool(validator_items),
+            english_validator_words=_deserialize_words(validator_items) if validator_items else None,
+            primary_language="hi",
+            primary_model_name="whisper",
+            secondary_model_name="hinglish_apex",
+            validator_model_name="whisper_en_validator",
         )
         chosen_words = comp.merged_words
         reseg_disagreements = [d.to_dict() for d in comp.disagreements]

@@ -27,7 +27,13 @@ from app.services.script_processor import (
     resolve_script_mode,
 )
 from app.services.segmentation import SegmentationConfig, segment_words_into_cues_with_info
-from eval.metrics import evaluate_transcript, word_timing_health
+from eval.metrics import (
+    evaluate_cue_and_meaning_checks,
+    evaluate_mixed_script_spans,
+    evaluate_transcript,
+    word_timing_health,
+)
+from app.services.diagnostics import query_system_hardware
 from eval.runner import run_evaluation
 
 
@@ -551,3 +557,100 @@ def test_redesigned_ui_jargon_removed_and_ids_consistent():
     js_refs = set(re.findall(r"""\$\(\s*['"]([^'"]+)['"]\s*\)""", js))
     missing = sorted(js_refs - set(html_ids))
     assert missing == [], f"Missing DOM IDs referenced by app.js: {missing}"
+
+
+def test_multiword_subalignment_homophone_guards_and_provenance():
+    # Multi-word (>3 words) English span + 2:1 compound merge + Marathi->English homophone rejection
+    indic = [
+        WordTiming(start=0.10, end=0.35, text="वेलकम"),
+        WordTiming(start=0.38, end=0.58, text="बॅक"),
+        WordTiming(start=0.60, end=0.72, text="टू"),
+        WordTiming(start=0.74, end=0.84, text="द"),
+        WordTiming(start=0.86, end=1.08, text="पार्ट"),
+        WordTiming(start=1.10, end=1.30, text="ऑफ"),
+        WordTiming(start=1.35, end=1.60, text="मायक्रो"),
+        WordTiming(start=1.62, end=1.95, text="नीडलिंग"),
+        WordTiming(start=2.05, end=2.35, text="तुमचे"),
+        WordTiming(start=2.40, end=2.65, text="केस"),
+        WordTiming(start=2.70, end=3.10, text="मजबूत"),
+    ]
+    whisper_mix = [
+        WordTiming(start=0.12, end=0.36, text="वेलकम", probability=0.8),
+        WordTiming(start=0.39, end=0.58, text="बॅक", probability=0.8),
+        WordTiming(start=0.61, end=0.72, text="टू", probability=0.8),
+        WordTiming(start=0.75, end=0.84, text="द", probability=0.8),
+        WordTiming(start=0.87, end=1.08, text="पार्ट", probability=0.8),
+        WordTiming(start=1.11, end=1.30, text="ऑफ", probability=0.8),
+        WordTiming(start=1.36, end=1.96, text="microneedling", probability=0.9),
+        WordTiming(start=2.06, end=2.35, text="तुमचे", probability=0.9),
+        WordTiming(start=2.41, end=2.65, text="केस", probability=0.9),
+        WordTiming(start=2.71, end=3.10, text="मजबूत", probability=0.9),
+    ]
+    whisper_en_validator = [
+        WordTiming(start=0.11, end=0.35, text="Welcome", probability=0.85),
+        WordTiming(start=0.38, end=0.58, text="back", probability=0.85),
+        WordTiming(start=0.60, end=0.72, text="to", probability=0.90),
+        WordTiming(start=0.74, end=0.84, text="the", probability=0.90),
+        WordTiming(start=0.86, end=1.08, text="part", probability=0.88),
+        WordTiming(start=1.10, end=1.30, text="of", probability=0.92),
+        # Deliberate Marathi->English homophone trap ("केस" vs "case") inside validator
+        WordTiming(start=2.40, end=2.65, text="case", probability=0.82),
+    ]
+    comp = compare_and_merge_candidates(
+        indic,
+        whisper_mix,
+        secondary_is_all_roman=False,
+        adopt_secondary_latin=True,
+        english_validator_words=whisper_en_validator,
+        primary_language="mr",
+        primary_model_name="indic_conformer",
+        secondary_model_name="whisper",
+        validator_model_name="whisper_en_validator",
+    )
+    texts = [w.text for w in comp.merged_words]
+    assert texts[:7] == ["Welcome", "back", "to", "the", "part", "of", "microneedling"]
+    assert "केस" in texts and "case" not in texts
+    assert comp.merged_words[6].raw_text == "मायक्रो नीडलिंग"
+    assert comp.merged_words[6].spoken_language == "en"
+    assert comp.merged_words[6].output_script == "Latin"
+    assert comp.merged_words[6].review_status == "adopted_secondary_latin"
+
+    # Guard against Hindi/Marathi false-Latin collisions ("ताकि"!="take", "थोड़ा"!="to the") while preserving valid English ("सेफ"->"safe")
+    hi_prim = [
+        WordTiming(start=0.10, end=0.40, text="ताकि", probability=0.9),
+        WordTiming(start=0.50, end=0.90, text="थोड़ा", probability=0.9),
+        WordTiming(start=1.00, end=1.40, text="सेफ", probability=0.9),
+    ]
+    hi_val = [
+        WordTiming(start=0.10, end=0.40, text="take", probability=0.9),
+        WordTiming(start=0.50, end=0.68, text="to", probability=0.9),
+        WordTiming(start=0.70, end=0.90, text="the", probability=0.9),
+        WordTiming(start=1.00, end=1.40, text="safe", probability=0.9),
+    ]
+    hi_comp = compare_and_merge_candidates(
+        hi_prim,
+        [],
+        primary_language="hi",
+        english_validator_words=hi_val,
+    )
+    assert [w.text for w in hi_comp.merged_words] == ["ताकि", "थोड़ा", "safe"]
+
+    # Ensure alignment validation & WordTiming.to_dict preserve provenance fields
+    repaired, _ = validate_and_repair_word_timings(comp.merged_words, audio_duration=3.5, language="mr")
+    d6 = repaired[6].to_dict()
+    assert d6["raw_text"] == "मायक्रो नीडलिंग"
+    assert d6["spoken_language"] == "en"
+    assert d6["review_status"] == "adopted_secondary_latin"
+
+    # Verify mixed-script & honest proxy evaluation metrics + hardware snapshot
+    m = evaluate_transcript("आज आपण basic skincare करूया", "आज आपण basic skincare करूया")
+    assert m.word_match_score == 100.0
+    spans = evaluate_mixed_script_spans("आज आपण basic skincare करूया", "आज आपण basic skincare करूया")
+    assert spans["english_preservation_rate"] == 1.0
+    assert spans["false_latin_on_indic"] == 0
+    checks = evaluate_cue_and_meaning_checks("आज आपण basic skincare करूया", "आज आपण basic skincare करूया", [{"start": 0.0, "end": 1.2, "text": "आज आपण basic skincare", "words": ["आज", "आपण", "basic", "skincare"]}])
+    assert checks["cues_exceeding_max_words"] == 0
+    assert "NOT_INDEPENDENTLY_VALIDATED" in checks["semantic_coherence_status"]
+    assert "NOT_VALIDATED_AGAINST_GOLD_TIMESTAMPS" in checks["timing_boundary_status"]
+    hw = query_system_hardware()
+    assert (hw.get("cpu_logical_cores") or 0) >= 1

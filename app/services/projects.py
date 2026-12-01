@@ -885,12 +885,14 @@ def get_or_create_thumbnail(project_id: str) -> Path:
 
     media_path = get_project_media_path(pid)
     tmp_thumb = thumb_path.with_name(f".thumb.{uuid.uuid4().hex[:6]}.tmp.jpg")
-    res = subprocess.run(
-        ["ffmpeg", "-y", "-ss", "1.0", "-i", str(media_path), "-vframes", "1", "-vf", "scale=320:-1", str(tmp_thumb)],
-        capture_output=True,
-    )
-    if res.returncode != 0 or not tmp_thumb.exists():
+    for seek_sec in ("1.0", "0.0"):
         tmp_thumb.unlink(missing_ok=True)
-        raise RuntimeError("Could not generate video thumbnail.")
-    os.replace(tmp_thumb, thumb_path)
-    return thumb_path
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-ss", seek_sec, "-i", str(media_path), "-vframes", "1", "-vf", "scale=320:-2", str(tmp_thumb)],
+            capture_output=True,
+        )
+        if res.returncode == 0 and tmp_thumb.exists() and tmp_thumb.stat().st_size > 0:
+            os.replace(tmp_thumb, thumb_path)
+            return thumb_path
+    tmp_thumb.unlink(missing_ok=True)
+    raise FileNotFoundError("Project media has no decodable video frame.")
