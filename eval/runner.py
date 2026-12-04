@@ -28,7 +28,9 @@ from eval.dataset import load_eval_suite
 from eval.metrics import (
     evaluate_cue_and_meaning_checks,
     evaluate_mixed_script_spans,
+    evaluate_phrase_boundary_f1,
     evaluate_transcript,
+    evaluate_word_timing_accuracy,
     word_timing_health,
 )
 
@@ -76,6 +78,9 @@ def _aggregate_corpus_summary(clean_items: list[dict[str, Any]]) -> dict[str, An
                 "en_ref_tokens": 0,
                 "en_preserved_hits": 0,
                 "false_latin_on_indic": 0,
+                "phrase_tp": 0,
+                "phrase_fp": 0,
+                "phrase_fn": 0,
                 "max_peak_ram_mb": 0.0,
                 "max_peak_vram_mb": 0,
             },
@@ -83,6 +88,7 @@ def _aggregate_corpus_summary(clean_items: list[dict[str, Any]]) -> dict[str, An
         nat = it.get("final_metrics_native", {})
         rom = it.get("final_metrics_roman_normalized", {})
         mix = it.get("mixed_script_metrics", {})
+        pb = it.get("phrase_boundary_metrics", {})
         grp["cases"] += 1
         grp["total_duration_sec"] += float(it.get("audio_duration_sec") or 0.0)
         grp["total_transcribe_sec"] += float(it.get("transcribe_sec") or 0.0)
@@ -94,6 +100,9 @@ def _aggregate_corpus_summary(clean_items: list[dict[str, Any]]) -> dict[str, An
         grp["en_ref_tokens"] += int(mix.get("ref_english_tokens") or 0)
         grp["en_preserved_hits"] += int(mix.get("english_preserved_hits") or 0)
         grp["false_latin_on_indic"] += int(mix.get("false_latin_on_indic") or 0)
+        grp["phrase_tp"] += int(pb.get("tp") or 0)
+        grp["phrase_fp"] += int(pb.get("fp") or 0)
+        grp["phrase_fn"] += int(pb.get("fn") or 0)
         grp["max_peak_ram_mb"] = max(grp["max_peak_ram_mb"], float(it.get("peak_ram_mb") or 0.0))
         grp["max_peak_vram_mb"] = max(grp["max_peak_vram_mb"], int(it.get("peak_vram_mb") or 0))
 
@@ -102,6 +111,11 @@ def _aggregate_corpus_summary(clean_items: list[dict[str, Any]]) -> dict[str, An
         nat_wer = (g["nat_sdi"] / g["nat_ref"]) if g["nat_ref"] else None
         rom_wer = (g["rom_sdi"] / g["rom_ref"]) if g["rom_ref"] else None
         dur = g["total_duration_sec"]
+        p_denom = g["phrase_tp"] + g["phrase_fp"]
+        r_denom = g["phrase_tp"] + g["phrase_fn"]
+        pb_prec = (g["phrase_tp"] / p_denom) if p_denom else None
+        pb_rec = (g["phrase_tp"] / r_denom) if r_denom else None
+        pb_f1 = ((2 * pb_prec * pb_rec) / (pb_prec + pb_rec)) if (pb_prec and pb_rec) else (0.0 if (pb_prec is not None and pb_rec is not None) else None)
         summary_engines[key] = {
             "cases_tested": g["cases"],
             "corpus_native_wer": round(nat_wer, 4) if nat_wer is not None else None,
@@ -112,6 +126,10 @@ def _aggregate_corpus_summary(clean_items: list[dict[str, Any]]) -> dict[str, An
             "english_preserved_hits": g["en_preserved_hits"],
             "english_preservation_rate": round(g["en_preserved_hits"] / g["en_ref_tokens"], 4) if g["en_ref_tokens"] else None,
             "false_latin_on_indic_count": g["false_latin_on_indic"],
+            "phrase_boundary_precision": round(pb_prec, 4) if pb_prec is not None else None,
+            "phrase_boundary_recall": round(pb_rec, 4) if pb_rec is not None else None,
+            "phrase_boundary_f1": round(pb_f1, 4) if pb_f1 is not None else None,
+            "timing_validation_status": "NOT_VALIDATED_AGAINST_GOLD_TIMESTAMPS",
             "total_duration_sec": round(dur, 2),
             "total_transcribe_sec": round(g["total_transcribe_sec"], 2),
             "total_end_to_end_sec": round(g["total_end_to_end_sec"], 2),
@@ -235,8 +253,15 @@ def _run_evaluation_inprocess(
     enable_forced_alignment: bool = True,
     out_path: Path | None = None,
     beam_size: int | None = None,
+    device: str = "auto",
+    compute_type: str = "auto",
+    performance_profile: str = "best_quality",
+    case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     cases = load_eval_suite(suite_path) if suite_path else load_eval_suite()
+    if case_ids:
+        wanted = set(case_ids)
+        cases = [c for c in cases if c.id in wanted]
     prepared_cases: list[dict[str, Any]] = []
     report_items: list[dict[str, Any]] = []
     missing_required = 0
@@ -309,7 +334,14 @@ def _run_evaluation_inprocess(
         if cache_key in asr_cache:
             res, fused_words, val_sec, fusion_meta = asr_cache[cache_key]
         else:
-            settings = StudioSettings(engine=target_id, audio_enhancement=audio_enhancement, beam_size=eff_beam)
+            settings = StudioSettings(
+                engine=target_id,
+                audio_enhancement=audio_enhancement,
+                beam_size=eff_beam,
+                device=device,
+                compute_type=compute_type,
+                performance_profile=performance_profile,
+            )
             try:
                 if target_id == "mixed_fusion":
                     res, fused_words, val_sec, fusion_meta = _run_mixed_fusion_for_case(case, asr_wav, duration, settings)
@@ -481,9 +513,21 @@ def _run_evaluation_inprocess(
                 "max_cue_words": max_cue_words,
                 "audio_coverage_ratio": coverage,
                 "timing_health": word_timing_health(script_words),
+                "timing_validation": evaluate_word_timing_accuracy(
+                    script_words, getattr(case, "word_timestamps_gold", None)
+                ),
+                "provenance": {
+                    "source": getattr(case, "source", "") or "internal_local_clip",
+                    "license": getattr(case, "license", "") or "private_eval_fixture",
+                    "annotator_status": getattr(case, "annotator_status", "") or "author_verified",
+                },
                 "fusion_info": rec["fusion_meta"],
                 "word_review_status_counts": prov_counts,
                 "mixed_script_metrics": evaluate_mixed_script_spans(case.reference_text, rec["final_joined"]),
+                "phrase_boundary_metrics": evaluate_phrase_boundary_f1(
+                    getattr(case, "phrase_boundaries", None) or case.reference_text,
+                    cues_dicts,
+                ),
                 "cue_and_meaning_checks": evaluate_cue_and_meaning_checks(case.reference_text, rec["final_joined"], cues_dicts),
                 "raw_metrics_native": rec["raw_metrics_native"].to_dict(),
                 "raw_metrics_roman_normalized": rec["raw_metrics_roman"].to_dict(),
@@ -521,6 +565,9 @@ def run_evaluation(
     enable_forced_alignment: bool = True,
     isolate_subprocesses: bool = True,
     beam_size: int | None = None,
+    device: str = "auto",
+    compute_type: str = "auto",
+    performance_profile: str = "best_quality",
 ) -> dict[str, Any]:
     cases = load_eval_suite(suite_path) if suite_path else load_eval_suite()
     real_cases = [c for c in cases if c.audio_path and c.resolved_audio_path() and c.resolved_audio_path().exists()]
@@ -542,6 +589,9 @@ def run_evaluation(
             enable_punctuation=enable_punctuation,
             enable_forced_alignment=enable_forced_alignment,
             beam_size=beam_size,
+            device=device,
+            compute_type=compute_type,
+            performance_profile=performance_profile,
         )
 
     per_target_results: dict[str, dict[str, Any]] = {}
@@ -560,6 +610,12 @@ def run_evaluation(
                 tid,
                 "--enhancement",
                 audio_enhancement,
+                "--device",
+                device,
+                "--compute-type",
+                compute_type,
+                "--performance-profile",
+                performance_profile,
                 "--in-process",
                 "--out",
                 str(sub_out),
@@ -636,6 +692,10 @@ def main() -> None:
     parser.add_argument("--no-punctuation", action="store_true", help="Disable punctuation restoration")
     parser.add_argument("--no-forced-alignment", action="store_true", help="Disable MMS_FA alignment")
     parser.add_argument("--beam-size", type=int, default=None, help="Override beam size")
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="Device override for benchmark matrix")
+    parser.add_argument("--compute-type", default="auto", help="Compute quantization type override (e.g. auto, int8, int8_float16, float16)")
+    parser.add_argument("--performance-profile", default="best_quality", choices=["best_quality", "balanced", "compatibility"])
+    parser.add_argument("--case-ids", nargs="*", default=None, help="Optional subset of case IDs to evaluate")
     parser.add_argument("--out", type=Path, default=None, help="Optional custom output JSON path")
     args = parser.parse_args()
 
@@ -648,6 +708,10 @@ def main() -> None:
             enable_forced_alignment=not args.no_forced_alignment,
             out_path=args.out,
             beam_size=args.beam_size,
+            device=args.device,
+            compute_type=args.compute_type,
+            performance_profile=args.performance_profile,
+            case_ids=args.case_ids,
         )
     else:
         report = run_evaluation(
@@ -658,6 +722,9 @@ def main() -> None:
             enable_forced_alignment=not args.no_forced_alignment,
             isolate_subprocesses=True,
             beam_size=args.beam_size,
+            device=args.device,
+            compute_type=args.compute_type,
+            performance_profile=args.performance_profile,
         )
 
     for item in report["results"]:

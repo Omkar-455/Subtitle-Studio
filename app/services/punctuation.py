@@ -69,8 +69,18 @@ def _load_pcs_model() -> Any | None:
     with _PUNCT_MODEL_LOCK:
         if _PUNCT_MODEL is not None:
             return _PUNCT_MODEL
-        if not (_PCS_DIR / "punct_cap_seg_47lang.onnx").exists():
-            _PUNCT_LOAD_ERROR = f"Local punctuation model not found in {_PCS_DIR}"
+        pcs_dir = _PCS_DIR
+        if not (pcs_dir / "punct_cap_seg_47lang.onnx").exists():
+            try:
+                from app.services.model_manager import resolve_model_path
+
+                reg_pcs = resolve_model_path("pcs_47lang")
+                if reg_pcs is not None:
+                    pcs_dir = reg_pcs
+            except Exception:
+                pass
+        if not (pcs_dir / "punct_cap_seg_47lang.onnx").exists():
+            _PUNCT_LOAD_ERROR = f"Local punctuation model not found in {pcs_dir}"
             return None
         try:
             configure_cuda_dll_paths()
@@ -83,7 +93,7 @@ def _load_pcs_model() -> Any | None:
                 spe_filename="spe_unigram_64k_lowercase_47lang.model",
                 model_filename="punct_cap_seg_47lang.onnx",
                 config_filename="config.yaml",
-                directory=str(_PCS_DIR),
+                directory=str(pcs_dir),
             )
             try:
                 _PUNCT_MODEL = PunctCapSegModelONNX(cfg, ort_providers=providers)

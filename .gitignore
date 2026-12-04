@@ -13,11 +13,23 @@ storage/cache/
 storage/exports/
 storage/jobs/
 storage/models/
+storage/cuda_runtime/
 storage/*.db
 storage/*.db-wal
 storage/*.db-shm
 storage/settings.json
+storage/paths.json
+storage/logs/
 .vercel/
+build/
+dist/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/backend/
 
 # OS / IDE / temp
 .DS_Store

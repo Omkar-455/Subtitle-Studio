@@ -65,6 +65,25 @@ def resolve_primary_engine_id(engine_id: str, language: str) -> str:
     return "whisper"
 
 
+def resolve_settings_for_runtime(settings: StudioSettings) -> tuple[StudioSettings, dict[str, Any]]:
+    """Resolve adaptive hardware-verified device/quantization/threads without silently downgrading ASR models."""
+    from app.services.hardware import resolve_runtime_profile
+
+    profile_info = resolve_runtime_profile(settings.performance_profile)
+    updates: dict[str, Any] = {}
+    req_dev = (settings.device or "auto").lower().strip()
+    if req_dev == "auto" or (req_dev == "cuda" and profile_info["whisper_device"] != "cuda"):
+        updates["device"] = profile_info["whisper_device"]
+    if (settings.compute_type or "auto").lower().strip() == "auto" or (
+        updates.get("device", settings.device) == "cpu" and "float16" in settings.compute_type
+    ):
+        updates["compute_type"] = profile_info["whisper_compute_type"]
+    if settings.cpu_threads <= 0:
+        updates["cpu_threads"] = int(profile_info["cpu_threads"])
+    resolved = settings.model_copy(update=updates) if updates else settings
+    return resolved, profile_info
+
+
 class EngineRegistry:
     """Thread-safe singleton cache preventing repeated loads while protecting 4GB VRAM and 15GB RAM."""
 
@@ -99,18 +118,33 @@ class EngineRegistry:
             gc.collect()
 
     def get_engine(self, settings: StudioSettings) -> ASREngine:
-        engine_id = settings.engine
+        resolved, profile_info = resolve_settings_for_runtime(settings)
+        engine_id = resolved.engine
 
         if engine_id == "indic_conformer":
+            indic_dev = profile_info.get("indic_device", resolved.device) if (settings.device or "auto").lower() in ("auto", "cuda") else settings.device
             with self._lock:
                 self._evict_all_except(keep_whisper_key=None, keep_indic=True)
-                if self._indic is None or self._indic.requested_device != settings.device:
-                    self._indic = IndicConformerEngine(device=settings.device, quantization=None)
+                if self._indic is None or self._indic.requested_device != indic_dev:
+                    self._indic = IndicConformerEngine(
+                        device=indic_dev,
+                        quantization=None,
+                        cpu_threads=resolved.cpu_threads,
+                    )
                 return self._indic
 
         if engine_id == "hinglish_apex":
             model_ref = str(HINGLISH_APEX_DIR) if (HINGLISH_APEX_DIR / "model.bin").exists() else "abhayhadez/anchor-hinglish-apex-ct2"
-            key = (model_ref, settings.device, settings.compute_type)
+            if model_ref.startswith("abhayhadez/"):
+                try:
+                    from app.services.model_manager import resolve_model_path
+
+                    reg_apex = resolve_model_path("anchor-hinglish-apex-ct2")
+                    if reg_apex is not None:
+                        model_ref = str(reg_apex)
+                except Exception:
+                    pass
+            key = (model_ref, resolved.device, resolved.compute_type)
             with self._lock:
                 if key not in self._whisper_cache:
                     self._evict_all_except(keep_whisper_key=key, keep_indic=False)
@@ -118,14 +152,15 @@ class EngineRegistry:
                         engine_id="hinglish_apex",
                         display_name="Whisper-Hindi2Hinglish-Apex (CT2)",
                         model_size=model_ref,
-                        device=settings.device,
-                        compute_type=settings.compute_type,
+                        device=resolved.device,
+                        compute_type=resolved.compute_type,
                         forced_language_code="en",
+                        cpu_threads=resolved.cpu_threads,
                     )
                 return self._whisper_cache[key]
 
         if engine_id == "hinglish_ct2":
-            key = ("MSpider3/whisper-hindi2hinglish-swift-ct2", settings.device, settings.compute_type)
+            key = ("MSpider3/whisper-hindi2hinglish-swift-ct2", resolved.device, resolved.compute_type)
             with self._lock:
                 if key not in self._whisper_cache:
                     self._evict_all_except(keep_whisper_key=key, keep_indic=False)
@@ -133,22 +168,34 @@ class EngineRegistry:
                         engine_id="hinglish_ct2",
                         display_name="Whisper-Hindi2Hinglish-Swift (CT2)",
                         model_size="MSpider3/whisper-hindi2hinglish-swift-ct2",
-                        device=settings.device,
-                        compute_type=settings.compute_type,
+                        device=resolved.device,
+                        compute_type=resolved.compute_type,
                         forced_language_code="en",
+                        cpu_threads=resolved.cpu_threads,
                     )
                 return self._whisper_cache[key]
 
-        key = (settings.whisper_model, settings.device, settings.compute_type)
+        whisper_ref = resolved.whisper_model
+        if whisper_ref == "large-v3":
+            try:
+                from app.services.model_manager import resolve_model_path
+
+                reg_wh = resolve_model_path("whisper-large-v3")
+                if reg_wh is not None:
+                    whisper_ref = str(reg_wh)
+            except Exception:
+                pass
+        key = (whisper_ref, resolved.device, resolved.compute_type)
         with self._lock:
             if key not in self._whisper_cache:
                 self._evict_all_except(keep_whisper_key=key, keep_indic=False)
                 self._whisper_cache[key] = WhisperEngine(
                     engine_id="whisper",
-                    display_name=f"Whisper {settings.whisper_model}",
-                    model_size=settings.whisper_model,
-                    device=settings.device,
-                    compute_type=settings.compute_type,
+                    display_name=f"Whisper {resolved.whisper_model}",
+                    model_size=whisper_ref,
+                    device=resolved.device,
+                    compute_type=resolved.compute_type,
+                    cpu_threads=resolved.cpu_threads,
                 )
             return self._whisper_cache[key]
 

@@ -60,7 +60,10 @@
     <div id="localConnectBanner" class="connect-banner hidden" role="status">
       <div class="connect-banner-copy">
         <strong>Connect to your computer</strong>
-        <p id="localConnectMessage">Run Subtitle Studio on your computer (<code>http://127.0.0.1:8000</code>), then connect. Media files stay on your device.</p>
+        <p id="localConnectMessage">Run Subtitle Studio on your computer (<code>http://127.0.0.1:8000</code>), or paste a Desktop Pairing URL / custom local port, then connect. Media files stay on your device.</p>
+        <div class="connect-banner-custom">
+          <input id="hostedBackendInput" type="text" class="pair-input" placeholder="http://127.0.0.1:8000 or Desktop pairing URL" aria-label="Local backend URL or Desktop pairing URL">
+        </div>
       </div>
       <div class="connect-banner-actions">
         <button id="bannerConnectBtn" type="button" class="btn primary small">Connect to this computer</button>
@@ -105,8 +108,8 @@
                 </div>
               </div>
               <div class="file-actions">
-                <button id="replaceMediaBtn" type="button" class="btn secondary small">Replace file</button>
-                <button id="removeMediaBtn" type="button" class="btn ghost small">Remove</button>
+                <button id="replaceMediaBtn" type="button" class="btn secondary small" title="Choose another audio or video file">Change file</button>
+                <button id="removeMediaBtn" type="button" class="btn ghost small" title="Remove selected media">Remove file</button>
               </div>
             </div>
           </div>
@@ -165,7 +168,11 @@
 
           <div class="create-footer">
             <span id="createReadyHint" class="footer-note">Media files stay on this computer during processing.</span>
-            <button id="generateBtn" type="button" class="btn primary cta-btn" disabled>Generate subtitles</button>
+            <div class="create-footer-actions">
+              <button id="resetFormBtn" type="button" class="btn ghost small" title="Clear media selection and reset options to defaults">Reset form</button>
+              <button id="newTranscriptionBtn" type="button" class="btn secondary small hidden" title="Clear previous run and start another transcription">New transcription</button>
+              <button id="generateBtn" type="button" class="btn primary cta-btn" disabled>Generate subtitles</button>
+            </div>
           </div>
         </div>
       </div>
@@ -266,6 +273,7 @@
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></svg>
             Projects
           </button>
+          <button id="editorNewTranscriptionBtn" type="button" class="btn secondary small" title="Start a new transcription with a different media file">+ New transcription</button>
           <span class="divider-v" aria-hidden="true"></span>
           <input id="editorProjectTitleInput" type="text" class="project-title-input" maxlength="180" aria-label="Project name" title="Edit project name">
         </div>
@@ -469,9 +477,49 @@
               <option value="ass">ASS</option>
             </select>
           </div>
+          <div class="settings-row">
+            <div>
+              <strong>Performance profile</strong>
+              <p class="row-desc">Adapts hardware acceleration and memory without downgrading accuracy.</p>
+            </div>
+            <select id="prefPerfProfile" aria-label="Performance profile">
+              <option value="best_quality">Best Quality (Recommended)</option>
+              <option value="balanced">Balanced</option>
+              <option value="compatibility">Compatibility</option>
+            </select>
+          </div>
         </div>
 
-        <div class="card settings-card">
+        <div class="card settings-card" id="settingsModelsCard">
+          <h2>Language Packs &amp; Hardware</h2>
+          <div class="settings-row">
+            <div>
+              <strong>Detected hardware</strong>
+              <p class="row-desc" id="settingsHwSummary">Inspecting system capabilities…</p>
+            </div>
+            <button id="verifyHwBtn" type="button" class="btn secondary small">Verify acceleration</button>
+          </div>
+          <div class="settings-row">
+            <div>
+              <strong>Offline language packs</strong>
+              <p class="row-desc" id="settingsPackSummary">Checking local packs…</p>
+            </div>
+            <button id="openOnboardingBtn" type="button" class="btn primary small">Manage language packs</button>
+          </div>
+          <div class="settings-row no-border">
+            <div>
+              <strong>Local storage</strong>
+              <p class="row-desc" id="settingsStorageSummary">—</p>
+              <p class="row-desc storage-paths-note" id="settingsPathsSummary"></p>
+            </div>
+            <div class="conn-actions">
+              <button id="moveModelsDirBtn" type="button" class="btn secondary small hidden">Change model folder</button>
+              <button id="cleanCacheBtn" type="button" class="btn secondary small">Clean temp cache</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card settings-card" id="settingsConnCard">
           <h2>Connection</h2>
           <div class="settings-row">
             <div>
@@ -483,9 +531,23 @@
               <button id="settingsConnectBtn" type="button" class="btn secondary small">Reconnect</button>
             </div>
           </div>
-          <div class="instructions-box">
+          <div class="settings-row hidden" id="desktopPairRow">
+            <div>
+              <strong>Pair hosted Vercel web frontend</strong>
+              <p class="row-desc" id="desktopPairDesc">Local desktop sidecar listens on an isolated loopback port with a session token.</p>
+            </div>
+            <div class="conn-actions">
+              <button id="copyWebPairUrlBtn" type="button" class="btn secondary small">Copy Vercel Pair URL</button>
+              <a id="openWebPortalBtn" href="https://subtitle-studio-sepia.vercel.app" target="_blank" rel="noopener noreferrer" class="btn ghost small">Open Web Portal</a>
+            </div>
+          </div>
+          <div class="instructions-box" id="settingsHostedInstructions">
             <strong>Connecting from a hosted browser</strong>
-            <p>Start the Windows application (<code>run_windows.bat</code> at <code>http://127.0.0.1:8000</code>), then click <b>Connect</b> above and allow Chrome's Local Network Access prompt if asked.</p>
+            <p>Install the <a href="https://github.com/Omkar-455/Subtitle-Studio/releases" target="_blank" rel="noopener noreferrer">Subtitle Studio desktop app</a> for Windows or macOS, run the local service (<code>http://127.0.0.1:8000</code>), or paste a Desktop Pairing URL below and click <b>Connect</b>.</p>
+            <div class="desktop-pair-row hidden" id="hostedPairRow">
+              <input id="settingsHostedBackendInput" type="text" class="pair-input" placeholder="http://127.0.0.1:8000 or Desktop pairing URL" aria-label="Local backend address">
+              <button id="applyHostedBackendBtn" type="button" class="btn secondary small">Apply &amp; Connect</button>
+            </div>
           </div>
         </div>
 
@@ -582,6 +644,64 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=20261128b"></script>
+<!-- First-Launch Setup & Offline Language Pack Manager Modal -->
+<div id="onboardingModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="onboardingModalTitle">
+  <div class="modal-card modal-wide">
+    <div class="modal-head-row">
+      <div>
+        <h3 id="onboardingModalTitle">Set up Subtitle Studio</h3>
+        <p class="modal-desc">Language packs download locally to your computer. Media stays on your device, and offline transcription is supported once your packs are installed.</p>
+      </div>
+      <button id="onboardingCloseBtn" type="button" class="icon-btn" aria-label="Close setup">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="hw-summary-box" id="onboardingHwBox">
+      <div>
+        <strong id="onboardingHwTitle">Checking hardware…</strong>
+        <div class="hw-meta" id="onboardingHwMeta">Inspecting CPU, RAM, GPU, and runtime providers…</div>
+      </div>
+      <div class="hw-actions">
+        <span class="status-tag" id="onboardingHwBadge">Checking</span>
+        <button id="onboardingVerifyHwBtn" type="button" class="btn secondary small">Verify</button>
+      </div>
+    </div>
+
+    <div class="storage-summary-line" id="onboardingStorageBox">Checking local storage and existing model caches…</div>
+
+    <div class="pack-section-label">Select language packs to install or keep offline:</div>
+    <div id="onboardingPacksGrid" class="pack-grid"></div>
+
+    <div id="onboardingProgressWrap" class="onboarding-progress hidden">
+      <div class="progress-track-sm"><div id="onboardingProgressFill" class="progress-fill-sm"></div></div>
+      <div class="onboarding-progress-row">
+        <span id="onboardingProgressText">Preparing…</span>
+        <button id="onboardingCancelDlBtn" type="button" class="btn ghost small">Pause / Cancel</button>
+      </div>
+    </div>
+
+    <div class="import-box">
+      <div class="pack-section-label">Already have models on another drive or external SSD?</div>
+      <div class="import-row">
+        <input id="onboardingImportPath" type="text" placeholder="Folder path containing downloaded models">
+        <button id="onboardingBrowseImportBtn" type="button" class="btn secondary small hidden">Browse…</button>
+        <button id="onboardingImportBtn" type="button" class="btn secondary small">Import &amp; Verify</button>
+      </div>
+      <label class="switch-label import-copy-label">
+        <input id="onboardingCopyImport" type="checkbox">
+        <span>Copy weights into app data folder (leave unchecked to reuse original path without duplicate storage)</span>
+      </label>
+      <div id="onboardingImportResult" class="import-result hidden"></div>
+    </div>
+
+    <div class="modal-actions">
+      <button id="onboardingInstallBtn" type="button" class="btn primary small">Install Selected Packs</button>
+      <button id="onboardingContinueBtn" type="button" class="btn secondary small">Continue to Workspace</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=20261201a"></script>
 </body>
 </html>

@@ -253,3 +253,178 @@ def word_timing_health(words: list[WordTiming]) -> dict[str, Any]:
         "overlaps": overlaps,
         "zero_durations": zero_durs,
     }
+
+
+def _split_reference_phrases(reference: str | list[str]) -> list[str]:
+    """Return normalized reference phrase chunks (supporting explicit phrase list or punctuation/conjunction boundaries)."""
+    import re
+
+    if isinstance(reference, (list, tuple)):
+        chunks = [str(x).strip() for x in reference if str(x).strip()]
+    else:
+        raw = str(reference or "").strip()
+        if not raw:
+            return []
+        # Split on strong clause/sentence punctuation and common coordinating breaks as a deterministic baseline
+        chunks = [c.strip() for c in re.split(r"(?<=[।.?!,;:])\s+", raw) if c.strip()]
+    return [normalize_for_eval(c, to_roman=True) for c in chunks if normalize_for_eval(c, to_roman=True)]
+
+
+def _boundary_positions_from_chunks(chunk_token_lists: list[list[str]]) -> set[int]:
+    """Convert ordered token chunks into cumulative inter-word boundary indices (1-based token count)."""
+    boundaries: set[int] = set()
+    offset = 0
+    for idx, toks in enumerate(chunk_token_lists):
+        offset += len(toks)
+        if idx < len(chunk_token_lists) - 1 and offset > 0:
+            boundaries.add(offset)
+    return boundaries
+
+
+def evaluate_phrase_boundary_f1(
+    reference_phrases: str | list[str],
+    cues: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute cue phrase-boundary Precision, Recall, and F1 over aligned token boundary offsets."""
+    ref_chunks_raw = _split_reference_phrases(reference_phrases)
+    # _split_reference_phrases returns strings from normalize_tokens; tokenize into words
+    ref_chunk_tokens = [chunk.split() for chunk in ref_chunks_raw if chunk.split()]
+    cue_chunk_tokens = [
+        normalize_for_eval(str(c.get("text", "")), to_roman=True).split()
+        for c in (cues or [])
+        if normalize_for_eval(str(c.get("text", "")), to_roman=True).split()
+    ]
+
+    ref_flat = [t for ch in ref_chunk_tokens for t in ch]
+    hyp_flat = [t for ch in cue_chunk_tokens for t in ch]
+    ref_bounds = _boundary_positions_from_chunks(ref_chunk_tokens)
+    hyp_bounds = _boundary_positions_from_chunks(cue_chunk_tokens)
+
+    if not ref_bounds and not hyp_bounds:
+        return {"precision": 1.0, "recall": 1.0, "f1": 1.0, "tp": 0, "fp": 0, "fn": 0, "ref_boundaries": 0, "hyp_boundaries": 0}
+    if not ref_bounds or not hyp_bounds:
+        tp = 0
+        fp = len(hyp_bounds)
+        fn = len(ref_bounds)
+        return {"precision": 0.0, "recall": 0.0, "f1": 0.0, "tp": tp, "fp": fp, "fn": fn, "ref_boundaries": len(ref_bounds), "hyp_boundaries": len(hyp_bounds)}
+
+    # Align reference word indices to hypothesis word indices via SequenceMatcher so minor ASR insertions/deletions don't shift every downstream boundary.
+    import difflib
+
+    sm = difflib.SequenceMatcher(None, ref_flat, hyp_flat)
+    ref_to_hyp_boundary: dict[int, int] = {}
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if i1 == i2 and j1 == j2:
+            continue
+        span_ref = max(1, i2 - i1)
+        span_hyp = max(0, j2 - j1)
+        for r_pos in range(i1, i2 + 1):
+            frac = (r_pos - i1) / span_ref
+            ref_to_hyp_boundary[r_pos] = round(j1 + frac * span_hyp)
+
+    mapped_ref_bounds = {ref_to_hyp_boundary.get(b, b) for b in ref_bounds if ref_to_hyp_boundary.get(b, b) > 0}
+    # Allow +-1 token tolerance for conjunction attachment Differences across styles
+    matched_ref: set[int] = set()
+    matched_hyp: set[int] = set()
+    for hb in sorted(hyp_bounds):
+        for tol in (0, -1, 1):
+            cand = hb + tol
+            if cand in mapped_ref_bounds and cand not in matched_ref:
+                matched_ref.add(cand)
+                matched_hyp.add(hb)
+                break
+
+    tp = len(matched_hyp)
+    fp = max(0, len(hyp_bounds) - tp)
+    fn = max(0, len(mapped_ref_bounds) - tp)
+    precision = round(tp / len(hyp_bounds), 4) if hyp_bounds else 0.0
+    recall = round(tp / len(mapped_ref_bounds), 4) if mapped_ref_bounds else 0.0
+    f1 = round((2 * precision * recall) / (precision + recall), 4) if (precision + recall) > 0 else 0.0
+    return {
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "ref_boundaries": len(mapped_ref_bounds),
+        "hyp_boundaries": len(hyp_bounds),
+        "mode": "annotated_phrase_chunks" if isinstance(reference_phrases, (list, tuple)) else "clause_punctuation_baseline",
+    }
+
+
+def evaluate_word_timing_accuracy(
+    words: list[Any],
+    gold_timestamps: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare predicted word start/end against gold human timestamps if present, or report NOT_VALIDATED_AGAINST_GOLD_TIMESTAMPS."""
+    if not gold_timestamps:
+        return {
+            "status": "NOT_VALIDATED_AGAINST_GOLD_TIMESTAMPS",
+            "validated_words": 0,
+            "median_start_err_ms": None,
+            "p95_start_err_ms": None,
+            "median_end_err_ms": None,
+            "p95_end_err_ms": None,
+        }
+
+    hyp_tokens: list[tuple[str, float, float]] = []
+    for w in words or []:
+        text = w.get("text", "") if isinstance(w, dict) else getattr(w, "text", "")
+        s = float(w.get("start", 0.0) if isinstance(w, dict) else getattr(w, "start", 0.0))
+        e = float(w.get("end", 0.0) if isinstance(w, dict) else getattr(w, "end", 0.0))
+        norm = normalize_for_eval(text, to_roman=True).strip()
+        if norm:
+            hyp_tokens.append((norm, s, e))
+
+    gold_tokens: list[tuple[str, float, float]] = []
+    for g in gold_timestamps:
+        norm = normalize_for_eval(str(g.get("text", "")), to_roman=True).strip()
+        if norm and "start" in g and "end" in g:
+            gold_tokens.append((norm, float(g["start"]), float(g["end"])))
+
+    if not hyp_tokens or not gold_tokens:
+        return {
+            "status": "NOT_VALIDATED_AGAINST_GOLD_TIMESTAMPS",
+            "validated_words": 0,
+            "median_start_err_ms": None,
+            "p95_start_err_ms": None,
+            "median_end_err_ms": None,
+            "p95_end_err_ms": None,
+        }
+
+    import difflib
+    import statistics
+
+    sm = difflib.SequenceMatcher(None, [t[0] for t in gold_tokens], [t[0] for t in hyp_tokens])
+    start_errs_ms: list[float] = []
+    end_errs_ms: list[float] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                _, gs, ge = gold_tokens[i1 + k]
+                _, hs, he = hyp_tokens[j1 + k]
+                start_errs_ms.append(abs(hs - gs) * 1000.0)
+                end_errs_ms.append(abs(he - ge) * 1000.0)
+
+    if not start_errs_ms:
+        return {
+            "status": "NO_ALIGNED_GOLD_TOKENS",
+            "validated_words": 0,
+            "median_start_err_ms": None,
+            "p95_start_err_ms": None,
+            "median_end_err_ms": None,
+            "p95_end_err_ms": None,
+        }
+
+    s_sorted = sorted(start_errs_ms)
+    e_sorted = sorted(end_errs_ms)
+    p95_idx = min(len(s_sorted) - 1, max(0, int(round(0.95 * (len(s_sorted) - 1)))))
+    return {
+        "status": "VALIDATED_AGAINST_GOLD_TIMESTAMPS",
+        "validated_words": len(s_sorted),
+        "median_start_err_ms": round(statistics.median(s_sorted), 1),
+        "p95_start_err_ms": round(s_sorted[p95_idx], 1),
+        "median_end_err_ms": round(statistics.median(e_sorted), 1),
+        "p95_end_err_ms": round(e_sorted[p95_idx], 1),
+    }

@@ -97,7 +97,13 @@ def _load_mms_aligner() -> tuple[Any, Any, Any, dict[str, int]] | None:
             import torchaudio
 
             torch.set_num_threads(min(6, max(1, (os.cpu_count() or 4) // 2)))
-            os.environ.setdefault("TORCH_HOME", str(MODELS_DIR / "torch"))
+            from app.services.model_manager import resolve_model_path
+
+            resolved_torch = resolve_model_path("torch-mms-fa")
+            if resolved_torch is not None:
+                os.environ["TORCH_HOME"] = str(resolved_torch)
+            else:
+                os.environ.setdefault("TORCH_HOME", str(MODELS_DIR / "torch"))
             bundle = torchaudio.pipelines.MMS_FA
             model = bundle.get_model()
             model.eval()

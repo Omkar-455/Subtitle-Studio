@@ -1,0 +1,14 @@
+{
+  "name": "subtitle-studio-desktop",
+  "private": true,
+  "version": "2.0.0",
+  "description": "Subtitle Studio 2.0 cross-platform Tauri 2 desktop wrapper",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "frontend-check": "node --check ../frontend/public/static/app.js"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0"
+  }
+}

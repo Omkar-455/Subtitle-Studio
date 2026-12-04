@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +78,9 @@ from pydantic import BaseModel, Field
 
 from app.config import (
     ALLOWED_EXTENSIONS,
+    DB_PATH,
     EXPORTS_DIR,
+    IS_DESKTOP_MODE,
     LANGUAGE_SCRIPT_OPTIONS,
     PUBLIC_DIR,
     STATIC_DIR,
@@ -90,12 +95,22 @@ from app.config import (
     settings_from_overrides,
 )
 from app.models.base import WordTiming
-from app.models.registry import ENGINE_CATALOG, REGISTRY, resolve_primary_engine_id
+from app.models.registry import ENGINE_CATALOG, REGISTRY, resolve_primary_engine_id, resolve_settings_for_runtime
 from app.services.alignment import align_words_acoustically, unload_mms_aligner, validate_and_repair_word_timings
 from app.services.audio import cleanup_cache, enhance_audio_wav, extract_mono_wav
 from app.services.comparison import compare_and_merge_candidates
 from app.services.diagnostics import ProcessingDiagnostics, query_gpu_telemetry, query_system_hardware
 from app.services.exporter import make_ass, make_srt, make_vtt
+from app.services.hardware import PERFORMANCE_PROFILES, detect_hardware, resolve_runtime_profile
+from app.services.model_manager import (
+    cancel_download_job,
+    discover_and_register_models,
+    get_download_job,
+    get_onboarding_status,
+    import_models_from_folder,
+    set_onboarding_completed,
+    start_pack_download,
+)
 from app.services.projects import (
     ProjectDeletionError,
     create_project,
@@ -113,28 +128,109 @@ from app.services.projects import (
 )
 from app.services.punctuation import restore_punctuation_on_words, unload_punctuation_model
 from app.services.script_processor import apply_script_and_correction, resolve_script_mode
-from app.services.segmentation import SegmentationConfig, segment_words_into_cues_with_info
+from app.services.segmentation import SegmentationConfig, segment_words_into_cues_with_info, unload_stanza_pipelines
+from app.services.storage_manager import (
+    cleanup_temp_artifacts,
+    get_storage_report,
+    migrate_legacy_projects_if_needed,
+    recover_interrupted_jobs,
+    relocate_data_directory,
+    run_db_migrations,
+)
 
 JOBS_DIR = STORAGE_DIR / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
-reconcile_projects()
+
+
+def _startup_initialize() -> None:
+    run_db_migrations(DB_PATH)
+    if IS_DESKTOP_MODE:
+        try:
+            migrate_legacy_projects_if_needed()
+        except Exception:
+            pass
+    reconcile_projects()
+    recover_interrupted_jobs(JOBS_DIR)
+    cleanup_temp_artifacts(STORAGE_DIR, max_age_hours=24.0)
+
+    def _bg_scan() -> None:
+        try:
+            discover_and_register_models(compute_sha256=False)
+        except Exception:
+            pass
+
+    threading.Thread(target=_bg_scan, name="model-cache-prescan", daemon=True).start()
+
+
+_startup_initialize()
 
 VERCEL_PRODUCTION_ORIGIN = "https://subtitle-studio-sepia.vercel.app"
+TAURI_ALLOWED_ORIGINS = {
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+}
 ALLOWED_CORS_ORIGINS = [
     VERCEL_PRODUCTION_ORIGIN,
     "http://127.0.0.1:8000",
     "http://localhost:8000",
+    *sorted(TAURI_ALLOWED_ORIGINS),
 ]
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
 _STATE_CHANGING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
-app = FastAPI(title="Subtitle Studio", version="0.4.0")
+
+def _active_auth_token() -> str:
+    return (os.getenv("SUBTITLE_STUDIO_AUTH_TOKEN") or "").strip()
+
+
+def _is_trusted_desktop_origin(origin: str) -> bool:
+    low = origin.strip().lower()
+    if low in TAURI_ALLOWED_ORIGINS:
+        return True
+    if low.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:")):
+        return True
+    return low in ("http://127.0.0.1", "http://localhost")
+
+
+def _graceful_backend_shutdown() -> None:
+    with _CANCEL_LOCK:
+        for jid, job in list(JOBS.items()):
+            if job.get("status") in ("queued", "processing"):
+                _CANCELLED_JOBS.add(jid)
+    try:
+        EXECUTOR.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass
+    try:
+        REGISTRY.unload_all()
+        unload_mms_aligner()
+        unload_punctuation_model()
+        unload_stanza_pipelines()
+    except Exception:
+        pass
+    try:
+        conn = sqlite3.connect(str(DB_PATH), timeout=5.0)
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.close()
+    except Exception:
+        pass
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    _graceful_backend_shutdown()
+
+
+app = FastAPI(title="Subtitle Studio", version="2.0.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|tauri\.localhost)(:\d+)?$|^tauri://localhost$",
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Subtitle-Studio-Client", "Accept", "Range"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Subtitle-Studio-Client", "X-Subtitle-Studio-Token", "Authorization", "Accept", "Range"],
     expose_headers=["Content-Range", "Content-Length", "Accept-Ranges", "Content-Disposition"],
     max_age=600,
 )
@@ -148,17 +244,45 @@ def _extract_hostname(host_header: str) -> str:
     return raw.split(":", 1)[0]
 
 
+def _extract_request_token(request: Request) -> str:
+    hdr = request.headers.get("x-subtitle-studio-token")
+    if hdr:
+        return hdr.strip()
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    if request.method == "GET" and (
+        request.url.path.startswith("/api/media/")
+        or request.url.path.endswith("/media")
+        or request.url.path.endswith("/thumbnail")
+        or "/download/" in request.url.path
+    ):
+        return (request.query_params.get("token") or "").strip()
+    return ""
+
+
 @app.middleware("http")
 async def local_security_and_pna_middleware(request: Request, call_next: Any) -> Any:
     hostname = _extract_hostname(request.headers.get("host", ""))
     if hostname and hostname not in ALLOWED_LOCAL_HOSTS:
         return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted host: {hostname}"})
 
+    auth_token = _active_auth_token()
     origin = request.headers.get("origin")
-    if origin and origin not in ALLOWED_CORS_ORIGINS:
-        return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted origin: {origin}"})
+    if origin:
+        clean_origin = origin.strip().rstrip("/")
+        if auth_token:
+            if not _is_trusted_desktop_origin(origin) and clean_origin != VERCEL_PRODUCTION_ORIGIN:
+                return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted desktop origin: {origin}"})
+        elif origin not in ALLOWED_CORS_ORIGINS and not _is_trusted_desktop_origin(origin):
+            return JSONResponse(status_code=403, content={"detail": f"Blocked untrusted origin: {origin}"})
 
-    if request.method in _STATE_CHANGING_METHODS and origin == VERCEL_PRODUCTION_ORIGIN:
+    if auth_token and request.method != "OPTIONS" and request.url.path.startswith("/api/"):
+        supplied = _extract_request_token(request)
+        if not supplied or not hmac.compare_digest(supplied, auth_token):
+            return JSONResponse(status_code=401, content={"detail": "Missing or invalid desktop session token."})
+
+    if not auth_token and request.method in _STATE_CHANGING_METHODS and origin == VERCEL_PRODUCTION_ORIGIN:
         if request.headers.get("x-subtitle-studio-client") != "subtitle-studio-web":
             return JSONResponse(
                 status_code=403,
@@ -168,6 +292,7 @@ async def local_security_and_pna_middleware(request: Request, call_next: Any) ->
     response = await call_next(request)
     if (
         origin in ALLOWED_CORS_ORIGINS
+        or (origin and _is_trusted_desktop_origin(origin))
         or request.headers.get("access-control-request-private-network", "").lower() == "true"
     ):
         response.headers["Access-Control-Allow-Private-Network"] = "true"
@@ -250,6 +375,24 @@ class SaveProjectRequest(BaseModel):
     settings: dict[str, Any] | None = None
 
 
+class PackDownloadRequest(BaseModel):
+    packs: list[str] = Field(default_factory=list)
+
+
+class ModelImportRequest(BaseModel):
+    folder_path: str = Field(..., min_length=1)
+    copy_into_cache: bool = False
+    verify_load: bool = True
+
+
+class StorageRelocateRequest(BaseModel):
+    kind: str = Field(..., min_length=1)  # "models" | "projects"
+    dest_dir: str = Field(..., min_length=1)
+    copy_existing: bool = True
+    verify_sha256: bool = True
+    delete_source: bool = False
+
+
 def _deserialize_words(items: list[dict[str, Any]]) -> list[WordTiming]:
     return [
         WordTiming(
@@ -289,6 +432,7 @@ def _run_transcription_job(
 ) -> None:
     job = _load_job(job_id)
     t_total_start = time.perf_counter()
+    settings, _rt_profile = resolve_settings_for_runtime(settings)
     run_comparison = settings.engine == "compare" or settings.compare_models
 
     hw_before = query_system_hardware()
@@ -347,9 +491,10 @@ def _run_transcription_job(
                     dl, dp = whi_probe.detect_language(asr_wav_path)
                     auto_detected_lang = dl
                     auto_detected_prob = dp
-                    if dl == "mr" and dp >= 0.40:
+                    indic_min_prob = 0.35 if settings.script_mode == "preserve_mixed" else 0.40
+                    if dl == "mr" and dp >= indic_min_prob:
                         resolved_spoken_language = "marathi"
-                    elif dl in ("hi", "ur") and dp >= 0.40:
+                    elif dl in ("hi", "ur") and dp >= indic_min_prob:
                         resolved_spoken_language = "hindi"
                     elif dl == "en" and dp >= 0.45:
                         resolved_spoken_language = "english"
@@ -404,17 +549,36 @@ def _run_transcription_job(
                     whi_eng = REGISTRY.get_engine(settings.model_copy(update={"engine": "whisper"}))
                     job.update(progress=58, message="Running Whisper Large-v3 (candidate 2/2)")
                     _save_job(job)
-                    whisper_result = whi_eng.transcribe(
-                        asr_wav_path,
-                        language="auto" if is_mixed_marathi else "marathi",
-                        script_mode=settings.script_mode,
-                        beam_size=settings.beam_size,
-                        vad_filter=settings.vad_filter,
-                        vad_min_silence_ms=settings.vad_min_silence_ms,
-                        vad_speech_pad_ms=settings.vad_speech_pad_ms,
-                        chunk_length_sec=settings.chunk_length_sec,
-                        progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.35, f"[Whisper] {msg}"),
-                    )
+                    try:
+                        whisper_result = whi_eng.transcribe(
+                            asr_wav_path,
+                            language="auto" if is_mixed_marathi else "marathi",
+                            script_mode=settings.script_mode,
+                            beam_size=settings.beam_size,
+                            vad_filter=settings.vad_filter,
+                            vad_min_silence_ms=settings.vad_min_silence_ms,
+                            vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                            chunk_length_sec=settings.chunk_length_sec,
+                            progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.35, f"[Whisper] {msg}"),
+                        )
+                    except Exception as first_sec_exc:
+                        if getattr(whi_eng, "device", "cpu") != "cpu":
+                            whi_eng = REGISTRY.get_engine(
+                                settings.model_copy(update={"engine": "whisper", "device": "cpu", "compute_type": "int8"})
+                            )
+                            whisper_result = whi_eng.transcribe(
+                                asr_wav_path,
+                                language="auto" if is_mixed_marathi else "marathi",
+                                script_mode=settings.script_mode,
+                                beam_size=settings.beam_size,
+                                vad_filter=settings.vad_filter,
+                                vad_min_silence_ms=settings.vad_min_silence_ms,
+                                vad_speech_pad_ms=settings.vad_speech_pad_ms,
+                                chunk_length_sec=settings.chunk_length_sec,
+                                progress_cb=lambda pct, msg: on_progress(58 + (pct - 25) * 0.35, f"[Whisper CPU fallback] {msg}"),
+                            )
+                        else:
+                            raise first_sec_exc
                     whisper_words, _ = validate_and_repair_word_timings(
                         whisper_result.words,
                         audio_duration=audio_duration,
@@ -668,6 +832,7 @@ def _run_transcription_job(
         )
         if needs_forced_align:
             REGISTRY.unload_all()
+            prior_limitations = list(align_report.limitations) if align_report is not None else []
             t_fa = time.perf_counter()
             try:
                 aligned_words, fa_method, fa_notes = align_words_acoustically(
@@ -685,7 +850,12 @@ def _run_transcription_job(
             )
             diag.alignment_sec += time.perf_counter() - t_fa
             diag.alignment_method = fa_method
-            diag.alignment_limitations = list(fa_notes) + list(align_report.limitations)
+            merged_limits = list(prior_limitations)
+            for note in list(fa_notes) + list(align_report.limitations):
+                if note not in merged_limits:
+                    merged_limits.append(note)
+            align_report.limitations = merged_limits
+            diag.alignment_limitations = merged_limits
         elif align_report is not None:
             diag.alignment_limitations = list(align_report.limitations)
 
@@ -723,12 +893,16 @@ def _run_transcription_job(
             pause_threshold_sec=settings.pause_threshold_sec,
             max_chars_per_second=settings.max_chars_per_second,
         )
-        cues, seg_method = segment_words_into_cues_with_info(
-            script_words,
-            seg_cfg,
-            audio_duration=audio_duration,
-            language=eff_lang_code,
-        )
+        try:
+            cues, seg_method = segment_words_into_cues_with_info(
+                script_words,
+                seg_cfg,
+                audio_duration=audio_duration,
+                language=eff_lang_code,
+            )
+        finally:
+            if _rt_profile.get("sequential_model_loading", True):
+                unload_stanza_pipelines()
         diag.segmentation_sec = time.perf_counter() - t_seg
         diag.segmentation_method = seg_method
 
@@ -836,18 +1010,31 @@ def index() -> FileResponse:
 
 
 @app.get("/api/health")
-def health() -> dict[str, Any]:
+def health(request: Request) -> dict[str, Any]:
     settings = load_settings()
     reg_status = REGISTRY.status()
+    fast_hw = detect_hardware(run_smoke_test=False)
+    rt_profile = resolve_runtime_profile(settings.performance_profile, hw=fast_hw)
+    host_hdr = request.headers.get("host") or f"127.0.0.1:{os.getenv('SUBTITLE_STUDIO_PORT', '8000')}"
+    backend_origin = f"http://{host_hdr}"
+    try:
+        local_port = int(host_hdr.rsplit(":", 1)[1]) if ":" in host_hdr else int(os.getenv("SUBTITLE_STUDIO_PORT", "8000"))
+    except ValueError:
+        local_port = int(os.getenv("SUBTITLE_STUDIO_PORT", "8000"))
     return {
         "status": "ok",
-        "backend_origin": "http://127.0.0.1:8000",
+        "version": "2.0.0",
+        "desktop_mode": IS_DESKTOP_MODE,
+        "auth_required": bool(_active_auth_token()),
+        "backend_origin": backend_origin,
+        "local_port": local_port,
         "allowed_origins": ALLOWED_CORS_ORIGINS,
         "model_loaded": len(reg_status["loaded_models"]) > 0,
-        "device": settings.device,
-        "compute_type": settings.compute_type,
-        "ct2_cuda_count": ctranslate2.get_cuda_device_count(),
-        "ort_providers": ort.get_available_providers(),
+        "device": rt_profile["whisper_device"] if settings.device == "auto" else settings.device,
+        "compute_type": rt_profile["whisper_compute_type"] if settings.compute_type == "auto" else settings.compute_type,
+        "runtime_profile": rt_profile,
+        "ct2_cuda_count": fast_hw["capabilities"]["ct2_cuda_device_count"],
+        "ort_providers": fast_hw["capabilities"]["ort_providers"],
         "gpu": query_gpu_telemetry(),
         "engines": reg_status,
     }
@@ -856,13 +1043,148 @@ def health() -> dict[str, Any]:
 @app.get("/api/config")
 def get_config() -> dict[str, Any]:
     settings = load_settings()
+    fast_hw = detect_hardware(run_smoke_test=False)
     return {
         "settings": settings.model_dump(),
+        "performance_profiles": list(PERFORMANCE_PROFILES),
+        "runtime_profile": resolve_runtime_profile(settings.performance_profile, hw=fast_hw),
         "languages": list(SUPPORTED_LANGUAGES.keys()),
         "script_modes": list(SUPPORTED_SCRIPT_MODES),
         "language_script_options": LANGUAGE_SCRIPT_OPTIONS,
         "engines": ENGINE_CATALOG,
     }
+
+
+@app.get("/api/hardware")
+def api_hardware(smoke_test: bool = True, refresh: bool = False) -> dict[str, Any]:
+    settings = load_settings()
+    hw = detect_hardware(run_smoke_test=smoke_test, refresh=refresh)
+    return {
+        "hardware": hw,
+        "runtime_profile": resolve_runtime_profile(settings.performance_profile, hw=hw),
+    }
+
+
+@app.post("/api/hardware/smoke-test")
+def api_hardware_smoke_test() -> dict[str, Any]:
+    settings = load_settings()
+    hw = detect_hardware(run_smoke_test=True, refresh=True)
+    return {
+        "hardware": hw,
+        "runtime_profile": resolve_runtime_profile(settings.performance_profile, hw=hw),
+    }
+
+
+@app.get("/api/storage")
+def api_storage() -> dict[str, Any]:
+    return get_storage_report()
+
+
+@app.get("/api/storage/paths")
+def api_storage_paths() -> dict[str, Any]:
+    rep = get_storage_report()
+    return {
+        "data_dir": rep["data_dir"],
+        "models_dir": rep["models_dir"],
+        "projects_dir": rep["projects_dir"],
+        "paths_config_path": rep["paths_config_path"],
+        "custom_paths": rep["custom_paths"],
+        "legacy_repo_dependencies": rep["legacy_repo_dependencies"],
+    }
+
+
+@app.post("/api/storage/paths")
+def api_update_storage_paths(payload: StorageRelocateRequest) -> dict[str, Any]:
+    try:
+        result = relocate_data_directory(
+            payload.kind,
+            payload.dest_dir,
+            copy_existing=payload.copy_existing,
+            verify_sha256=payload.verify_sha256,
+            delete_source=payload.delete_source,
+        )
+        return {"result": result, "storage": get_storage_report()}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, str(exc)) from exc
+
+
+@app.post("/api/storage/cleanup")
+def api_storage_cleanup() -> dict[str, Any]:
+    cleaned = cleanup_temp_artifacts(STORAGE_DIR, max_age_hours=0.0)
+    return {"cleaned": cleaned, "storage": get_storage_report()}
+
+
+@app.get("/api/onboarding/status")
+def api_onboarding_status() -> dict[str, Any]:
+    settings = load_settings()
+    hw = detect_hardware(run_smoke_test=True)
+    st = get_onboarding_status()
+    st["hardware"] = hw
+    st["runtime_profile"] = resolve_runtime_profile(settings.performance_profile, hw=hw)
+    st["storage"] = get_storage_report()
+    return st
+
+
+@app.post("/api/onboarding/complete")
+def api_onboarding_complete() -> dict[str, Any]:
+    return set_onboarding_completed(True)
+
+
+@app.get("/api/models/inventory")
+def api_models_inventory(verify_hashes: bool = False) -> dict[str, Any]:
+    return discover_and_register_models(compute_sha256=verify_hashes)
+
+
+@app.post("/api/models/download")
+def api_models_download(payload: PackDownloadRequest) -> dict[str, Any]:
+    try:
+        return start_pack_download(payload.packs)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/models/downloads/{job_id}")
+def api_models_download_status(job_id: str) -> dict[str, Any]:
+    job = get_download_job(job_id)
+    if not job:
+        raise HTTPException(404, "Model download job not found.")
+    return job
+
+
+@app.post("/api/models/downloads/{job_id}/cancel")
+def api_models_download_cancel(job_id: str) -> dict[str, Any]:
+    if not cancel_download_job(job_id):
+        raise HTTPException(404, "Model download job not found.")
+    return {"cancelled": True, "job_id": job_id}
+
+
+@app.post("/api/models/import")
+def api_models_import(payload: ModelImportRequest) -> dict[str, Any]:
+    try:
+        return import_models_from_folder(
+            payload.folder_path,
+            copy_into_cache=payload.copy_into_cache,
+            verify_load=payload.verify_load,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/shutdown")
+def api_shutdown() -> dict[str, Any]:
+    """Flush databases, cancel active jobs, unload weights, and trigger clean desktop backend exit."""
+    _graceful_backend_shutdown()
+    if os.getenv("SUBTITLE_STUDIO_ALLOW_EXIT", "0") == "1" or IS_DESKTOP_MODE:
+        def _delayed_exit() -> None:
+            time.sleep(0.25)
+            os._exit(0)
+
+        threading.Thread(target=_delayed_exit, daemon=True).start()
+    return {"status": "shutting_down"}
 
 
 @app.post("/api/config")
@@ -879,6 +1201,7 @@ async def transcribe(
     language: str = Form("auto"),
     project_name: str | None = Form(None),
     engine: str | None = Form(None),
+    performance_profile: str | None = Form(None),
     whisper_model: str | None = Form(None),
     compute_type: str | None = Form(None),
     beam_size: int | None = Form(None),
@@ -901,6 +1224,7 @@ async def transcribe(
 
     settings = settings_from_overrides(
         engine=engine,
+        performance_profile=performance_profile,
         whisper_model=whisper_model,
         compute_type=compute_type,
         beam_size=beam_size,

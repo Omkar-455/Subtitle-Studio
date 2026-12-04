@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  python-and-frontend:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install FFmpeg
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install ffmpeg
+          else
+            choco install ffmpeg --no-progress || true
+          fi
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pyinstaller
+
+      - name: Check frontend JavaScript syntax
+        run: node --check frontend/public/static/app.js
+
+      - name: Run Python tests
+        env:
+          PYTHONPATH: .
+        run: pytest -v
+
+  tauri-rust-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Prepare empty sidecar resource placeholder for Cargo check
+        shell: bash
+        run: |
+          mkdir -p desktop/src-tauri/resources/backend
+          touch desktop/src-tauri/resources/backend/.placeholder
+
+      - name: Install desktop CLI dependencies & run cargo build
+        working-directory: desktop
+        shell: bash
+        run: |
+          npm install
+          cd src-tauri
+          cargo build --locked || cargo build

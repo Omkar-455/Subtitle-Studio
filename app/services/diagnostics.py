@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import os
 import platform
 import shutil
@@ -10,59 +9,45 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 
 def query_system_hardware() -> dict[str, Any]:
     """Collect real local OS, CPU, physical/commit RAM, process working set, and disk telemetry."""
-    total_phys_gb = None
-    avail_phys_gb = None
-    avail_commit_gb = None
-    proc_ws_mb = None
-    proc_peak_ws_mb = None
+    vm = psutil.virtual_memory()
+    total_phys_gb: float | None = round(vm.total / (1024**3), 2)
+    avail_phys_gb: float | None = round(vm.available / (1024**3), 2)
+    avail_commit_gb: float | None = None
+    proc_ws_mb: float | None = None
+    proc_peak_ws_mb: float | None = None
+
+    try:
+        proc = psutil.Process()
+        mem_info = proc.memory_info()
+        proc_ws_mb = round(mem_info.rss / (1024**2), 1)
+        proc_peak_ws_mb = round(getattr(mem_info, "peak_wset", mem_info.rss) / (1024**2), 1)
+    except Exception:
+        pass
 
     if os.name == "nt":
         try:
             class _MEMORYSTATUSEX(ctypes.Structure):
                 _fields_ = [
-                    ("dwLength", wintypes.DWORD),
-                    ("dwMemoryLoad", wintypes.DWORD),
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
                     ("ullTotalPhys", ctypes.c_uint64),
                     ("ullAvailPhys", ctypes.c_uint64),
                     ("ullTotalPageFile", ctypes.c_uint64),
                     ("ullAvailPageFile", ctypes.c_uint64),
                     ("ullTotalVirtual", ctypes.c_uint64),
                     ("ullAvailVirtual", ctypes.c_uint64),
-                    ("sullAvailExtendedVirtual", ctypes.c_uint64),
-                ]
-
-            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
                 ]
 
             ms = _MEMORYSTATUSEX()
             ms.dwLength = ctypes.sizeof(ms)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
-            total_phys_gb = round(ms.ullTotalPhys / (1024**3), 2)
-            avail_phys_gb = round(ms.ullAvailPhys / (1024**3), 2)
-            avail_commit_gb = round(ms.ullAvailPageFile / (1024**3), 2)
-
-            pmc = _PROCESS_MEMORY_COUNTERS()
-            pmc.cb = ctypes.sizeof(pmc)
-            k32 = ctypes.windll.kernel32
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
-            if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-                proc_ws_mb = round(pmc.WorkingSetSize / (1024**2), 1)
-                proc_peak_ws_mb = round(pmc.PeakWorkingSetSize / (1024**2), 1)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                avail_commit_gb = round(ms.ullAvailPageFile / (1024**3), 2)
         except Exception:
             pass
 
@@ -79,7 +64,8 @@ def query_system_hardware() -> dict[str, Any]:
         "os": platform.platform(),
         "machine": platform.machine(),
         "cpu_model": platform.processor() or "unknown",
-        "cpu_logical_cores": os.cpu_count() or 1,
+        "cpu_physical_cores": psutil.cpu_count(logical=False) or (os.cpu_count() or 1),
+        "cpu_logical_cores": psutil.cpu_count(logical=True) or (os.cpu_count() or 1),
         "ram_total_gb": total_phys_gb,
         "ram_available_gb": avail_phys_gb,
         "commit_available_gb": avail_commit_gb,
@@ -91,7 +77,15 @@ def query_system_hardware() -> dict[str, Any]:
 
 
 def query_gpu_telemetry() -> dict[str, Any]:
-    """Query live NVIDIA GPU memory and utilization via nvidia-smi."""
+    """Query live NVIDIA GPU memory and utilization via NVML or nvidia-smi fallback."""
+    try:
+        from app.services.hardware import _probe_nvml, _probe_nvidia_smi
+
+        nv = _probe_nvml() or _probe_nvidia_smi()
+        if nv:
+            return nv
+    except Exception:
+        pass
     try:
         res = subprocess.run(
             [

@@ -78,8 +78,28 @@ def compute_file_hash(path: Path, chunk_bytes: int = 1024 * 1024) -> str:
     return hasher.hexdigest()[:16]
 
 
+def _probe_media_pyav(input_path: Path) -> AudioProbe:
+    """Fallback media probe via bundled PyAV when ffprobe binary is intentionally omitted."""
+    try:
+        import av
+
+        with av.open(str(input_path)) as container:
+            audio_stream = next((s for s in container.streams if s.type == "audio"), None)
+            dur = float(container.duration / 1_000_000.0) if container.duration else 0.0
+            if audio_stream is None:
+                return AudioProbe(duration=dur, sample_rate=0, channels=0, codec="unknown")
+            if not dur and audio_stream.duration and audio_stream.time_base:
+                dur = float(audio_stream.duration * audio_stream.time_base)
+            sr = int(getattr(audio_stream, "sample_rate", 0) or 0)
+            ch = int(getattr(audio_stream, "channels", 0) or 0)
+            codec = str(getattr(audio_stream.codec_context, "name", "unknown") or "unknown")
+            return AudioProbe(duration=dur, sample_rate=sr, channels=ch, codec=codec)
+    except Exception:
+        return AudioProbe(duration=0.0, sample_rate=0, channels=0, codec="unknown")
+
+
 def probe_media(input_path: Path) -> AudioProbe:
-    """Inspect duration and audio stream metadata using ffprobe."""
+    """Inspect duration and audio stream metadata using ffprobe with PyAV fallback."""
     command = [
         "ffprobe",
         "-v",
@@ -90,9 +110,12 @@ def probe_media(input_path: Path) -> AudioProbe:
         "-show_streams",
         str(input_path),
     ]
-    result = subprocess.run(command, capture_output=True, text=True)
+    try:
+        result = subprocess.run(command, capture_output=True, text=True)
+    except FileNotFoundError:
+        return _probe_media_pyav(input_path)
     if result.returncode != 0:
-        return AudioProbe(duration=0.0, sample_rate=0, channels=0, codec="unknown")
+        return _probe_media_pyav(input_path)
     try:
         data = json.loads(result.stdout)
         fmt_dur = float(data.get("format", {}).get("duration") or 0.0)
@@ -106,7 +129,7 @@ def probe_media(input_path: Path) -> AudioProbe:
         dur = fmt_dur or float(audio_stream.get("duration") or 0.0)
         return AudioProbe(duration=dur, sample_rate=sr, channels=ch, codec=codec)
     except Exception:
-        return AudioProbe(duration=0.0, sample_rate=0, channels=0, codec="unknown")
+        return _probe_media_pyav(input_path)
 
 
 def wav_duration(wav_path: Path) -> float:

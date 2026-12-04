@@ -7,6 +7,7 @@ const defaultPrefs = {
   maxWords: '4',
   writingStyle: 'mixed',
   exportFormat: 'srt',
+  performanceProfile: 'best_quality',
   projectsView: 'list',
   devMode: false,
 };
@@ -39,11 +40,80 @@ function applyTheme(theme) {
   drawTimeline();
 }
 
-// ---------- Centralized Local/Hosted API Client ----------
+// ---------- Centralized Local / Desktop / Hosted API Client ----------
 const LOCAL_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const TAURI_HOSTNAMES = new Set(['tauri.localhost']);
+const isTauriDesktop = Boolean(
+  (typeof window !== 'undefined' && (window.__TAURI_INTERNALS__ || window.__TAURI__))
+  || TAURI_HOSTNAMES.has(window.location.hostname)
+  || window.location.protocol === 'tauri:'
+);
 const LOCAL_BACKEND_ORIGIN = 'http://127.0.0.1:8000';
+const HOSTED_BACKEND_STORAGE_KEY = 'subtitleStudio.hostedBackendUrl.v1';
 const CLIENT_HEADER_NAME = 'X-Subtitle-Studio-Client';
 const CLIENT_HEADER_VALUE = 'subtitle-studio-web';
+const TOKEN_HEADER_NAME = 'X-Subtitle-Studio-Token';
+
+function normalizeLoopbackBackendUrl(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return '';
+  let cand = txt;
+  if (/^\d{2,5}$/.test(cand)) {
+    cand = `http://127.0.0.1:${cand}`;
+  } else if (/^(127\.0\.0\.1|localhost|\[::1\]):\d{2,5}$/i.test(cand)) {
+    cand = `http://${cand}`;
+  }
+  const parsed = new URL(cand);
+  if (parsed.protocol !== 'http:') {
+    throw new Error('Local backend URL must use http:// on loopback.');
+  }
+  if (!LOCAL_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+    throw new Error('Only local loopback addresses (127.0.0.1, localhost, [::1]) are permitted.');
+  }
+  const portNum = parsed.port ? Number(parsed.port) : 80;
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error('Invalid local backend port number.');
+  }
+  return `${parsed.protocol}//${parsed.host}`;
+}
+
+function parseHostedBackendSpec(rawInput) {
+  const raw = String(rawInput || '').trim();
+  if (!raw) return { baseUrl: LOCAL_BACKEND_ORIGIN, token: '' };
+  try {
+    if (/^https?:\/\//i.test(raw) && (raw.includes('#') || raw.includes('?'))) {
+      const full = new URL(raw);
+      const hashParams = new URLSearchParams((full.hash || '').replace(/^#/, ''));
+      const queryParams = full.searchParams;
+      const bParam = hashParams.get('backend') || queryParams.get('backend');
+      const pParam = hashParams.get('port') || queryParams.get('port');
+      const tParam = hashParams.get('token') || '';
+      if (bParam || pParam) {
+        return {
+          baseUrl: normalizeLoopbackBackendUrl(bParam || pParam),
+          token: tParam.trim(),
+        };
+      }
+    }
+  } catch (err) {
+    if (/loopback|port/i.test(String(err?.message || ''))) throw err;
+  }
+  return { baseUrl: normalizeLoopbackBackendUrl(raw), token: '' };
+}
+
+function loadSavedHostedBackendUrl() {
+  try {
+    const saved = localStorage.getItem(HOSTED_BACKEND_STORAGE_KEY);
+    if (saved) return normalizeLoopbackBackendUrl(saved);
+  } catch (_) { }
+  return LOCAL_BACKEND_ORIGIN;
+}
+
+function saveHostedBackendUrl(url) {
+  try {
+    localStorage.setItem(HOSTED_BACKEND_STORAGE_KEY, url);
+  } catch (_) { }
+}
 
 const errorHistory = [];
 
@@ -56,21 +126,82 @@ function recordDeveloperLog(msg) {
   }
 }
 
+async function invokeTauri(cmd, args = {}) {
+  const internals = window.__TAURI_INTERNALS__;
+  if (internals && typeof internals.invoke === 'function') {
+    return await internals.invoke(cmd, args);
+  }
+  const core = window.__TAURI__?.core;
+  if (core && typeof core.invoke === 'function') {
+    return await core.invoke(cmd, args);
+  }
+  throw new Error('Tauri IPC bridge unavailable.');
+}
+
 const apiClient = {
-  isHostedOrigin: !LOCAL_HOSTNAMES.has(window.location.hostname),
-  baseUrl: !LOCAL_HOSTNAMES.has(window.location.hostname) ? LOCAL_BACKEND_ORIGIN : '',
+  isDesktopApp: isTauriDesktop,
+  isHostedOrigin: !isTauriDesktop && !LOCAL_HOSTNAMES.has(window.location.hostname),
+  baseUrl: (!isTauriDesktop && !LOCAL_HOSTNAMES.has(window.location.hostname)) ? loadSavedHostedBackendUrl() : '',
+  authToken: '',
   connected: false,
+  hadHealthySession: false,
+
+  setDesktopBackend(baseUrl, token) {
+    this.isDesktopApp = true;
+    this.isHostedOrigin = false;
+    this.baseUrl = baseUrl ? String(baseUrl).replace(/\/+$/, '') : '';
+    this.authToken = String(token || '');
+  },
+
+  setHostedBackend(baseUrl, token = '') {
+    const clean = normalizeLoopbackBackendUrl(baseUrl || LOCAL_BACKEND_ORIGIN);
+    this.isDesktopApp = false;
+    this.isHostedOrigin = true;
+    this.baseUrl = clean;
+    this.authToken = String(token || '').trim();
+    saveHostedBackendUrl(clean);
+    if ($('hostedBackendInput')) $('hostedBackendInput').value = clean;
+    if ($('settingsHostedBackendInput')) $('settingsHostedBackendInput').value = clean;
+    return clean;
+  },
+
+  validateBaseUrl() {
+    if (this.isDesktopApp) {
+      if (!this.baseUrl) return false;
+      try {
+        const parsed = new URL(this.baseUrl);
+        return LOCAL_HOSTNAMES.has(parsed.hostname) && Number(parsed.port) > 0;
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
+  },
 
   url(path) {
     const raw = String(path || '');
+    let built;
     if (/^https?:\/\//i.test(raw)) {
       if (this.isHostedOrigin && !raw.startsWith(this.baseUrl)) {
-        throw new Error(`Blocked remote media/API target: ${raw}`);
+        throw new Error(`Invalid or unavailable backend address: ${raw}`);
       }
-      return raw;
+      built = raw;
+    } else {
+      if (this.isDesktopApp && !this.validateBaseUrl()) {
+        throw new Error(`Invalid or unavailable backend address (${this.baseUrl || 'not assigned'}).`);
+      }
+      const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
+      built = `${this.baseUrl}${cleanPath}`;
     }
-    const cleanPath = raw.startsWith('/') ? raw : `/${raw}`;
-    return `${this.baseUrl}${cleanPath}`;
+    if (
+      this.authToken
+      && (/\/media(\/|\?|$)/.test(built) || /\/thumbnail(\?|$)/.test(built) || /\/download\//.test(built))
+      && !/[?&]token=/.test(built)
+    ) {
+      const sep = built.includes('?') ? '&' : '?';
+      built = `${built}${sep}token=${encodeURIComponent(this.authToken)}`;
+    }
+    return built;
   },
 
   async checkLocalNetworkPermission() {
@@ -87,12 +218,25 @@ const apiClient = {
     const targetUrl = this.url(path);
     const headers = new Headers(options.headers || {});
     if (!headers.has(CLIENT_HEADER_NAME)) {
-      headers.set(CLIENT_HEADER_NAME, CLIENT_HEADER_VALUE);
+      headers.set(CLIENT_HEADER_NAME, this.isDesktopApp ? 'subtitle-studio-desktop' : CLIENT_HEADER_VALUE);
+    }
+    if (this.authToken && !headers.has(TOKEN_HEADER_NAME)) {
+      headers.set(TOKEN_HEADER_NAME, this.authToken);
+    }
+    const { timeoutMs, signal: externalSignal, ...fetchRest } = options;
+    let timeoutId = null;
+    let ctrl = null;
+    let activeSignal = externalSignal;
+    if (typeof timeoutMs === 'number' && timeoutMs > 0 && !externalSignal && typeof AbortController !== 'undefined') {
+      ctrl = new AbortController();
+      activeSignal = ctrl.signal;
+      timeoutId = setTimeout(() => ctrl.abort(), timeoutMs);
     }
     const init = {
-      ...options,
+      ...fetchRest,
       headers,
-      mode: this.isHostedOrigin ? 'cors' : (options.mode || 'same-origin'),
+      signal: activeSignal,
+      mode: (this.isHostedOrigin || this.isDesktopApp) ? 'cors' : (options.mode || 'same-origin'),
       credentials: 'omit',
     };
     if (this.isHostedOrigin) {
@@ -107,12 +251,52 @@ const apiClient = {
         return await fetch(targetUrl, fallbackInit);
       }
       throw err;
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
     }
+  },
+
+  async _classifyDesktopFetchFailure(err, path) {
+    if (err && (err.name === 'AbortError' || /aborted|timed out/i.test(String(err.message || '')))) {
+      return path === '/api/health'
+        ? 'Backend health check timed out before the local service responded.'
+        : 'API request failed: local backend timed out.';
+    }
+    if (isTauriDesktop) {
+      try {
+        const conn = await invokeTauri('get_backend_connection');
+        if (conn) {
+          if (conn.status === 'not_started') {
+            return `Backend not started: ${conn.last_error || 'Sidecar process was not launched.'}`;
+          }
+          if (conn.status === 'crashed' || conn.status === 'stopped') {
+            const detail = conn.last_error || (conn.log_path ? `See log: ${conn.log_path}` : 'No error details available.');
+            return this.hadHealthySession
+              ? `Backend process unexpectedly stopped: ${detail}`
+              : `Backend startup failed: ${detail}`;
+          }
+          if (!conn.base_url) {
+            return 'Invalid or unavailable backend address: local backend port has not been assigned yet.';
+          }
+        }
+      } catch (_) {
+        // Fall back to address message below if IPC is unavailable
+      }
+    }
+    if (!this.validateBaseUrl()) {
+      return `Invalid or unavailable backend address (${this.baseUrl || 'not assigned'}).`;
+    }
+    return this.hadHealthySession
+      ? `Backend process unexpectedly stopped or became unreachable at ${this.baseUrl}.`
+      : `Invalid or unavailable backend address (${this.baseUrl || 'http://127.0.0.1:8000'}): ${err?.message || err}`;
   },
 
   async requestJson(path, options = {}, { allowDisconnected = false } = {}) {
     if (this.isHostedOrigin && !this.connected && !allowDisconnected) {
       throw new Error('Not connected to this computer. Click "Connect to this computer" to connect.');
+    }
+    if (this.isDesktopApp && !this.connected && !allowDisconnected) {
+      throw new Error('Backend not ready yet. Waiting for local Subtitle Studio service.');
     }
     let res;
     try {
@@ -127,15 +311,17 @@ const apiClient = {
           );
         }
         throw new Error(
-          'Could not reach local backend at http://127.0.0.1:8000. Start Subtitle Studio on this computer and allow Chrome Local Network Access if prompted.'
+          `Could not reach local backend at ${this.baseUrl || LOCAL_BACKEND_ORIGIN}. Start Subtitle Studio on this computer (or enter the Desktop Pairing URL / local port) and allow Chrome Local Network Access if prompted.`
         );
       }
-      throw new Error(`Connection error: ${err.message || err}`);
+      this.setConnectionState('disconnected');
+      const detailed = await this._classifyDesktopFetchFailure(err, path);
+      throw new Error(detailed);
     }
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const msg = typeof data.detail === 'string' ? data.detail : `Request failed (${res.status})`;
-      throw new Error(msg);
+      const msg = typeof data.detail === 'string' ? data.detail : `HTTP ${res.status}`;
+      throw new Error(`API request failed (${res.status}): ${msg}`);
     }
     return data;
   },
@@ -168,30 +354,59 @@ const apiClient = {
     return this.requestJson(path, { method: 'POST', body: formData }, opts);
   },
 
+  sanitizeFilename(name, fallback = 'subtitles.srt') {
+    const clean = String(name || '')
+      .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '_')
+      .trim()
+      .replace(/^[._\s]+|[.\s]+$/g, '');
+    return clean || fallback;
+  },
+
   async downloadFile(downloadPath, filename) {
     if (this.isHostedOrigin && !this.connected) {
       throw new Error('Not connected to local backend.');
     }
     const res = await this._rawFetch(downloadPath, { method: 'GET' });
     if (!res.ok) throw new Error(`Export download failed (${res.status})`);
+    const cleanFilename = this.sanitizeFilename(filename, 'subtitles.srt');
     const blob = await res.blob();
+    if (isTauriDesktop && (window.__TAURI_INTERNALS__ || window.__TAURI__?.core)) {
+      try {
+        const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+        const savedPath = await invokeTauri('save_export_file', {
+          filename: cleanFilename,
+          bytes,
+        });
+        if (!savedPath) {
+          return { saved: false, cancelled: true, path: null };
+        }
+        return { saved: true, cancelled: false, path: savedPath };
+      } catch (ipcErr) {
+        if (!/save_export_file/i.test(String(ipcErr?.message || ipcErr || ''))) {
+          throw ipcErr;
+        }
+        // Fallback to browser download below only if native command is unavailable
+      }
+    }
     const objUrl = URL.createObjectURL(blob);
     try {
       const a = document.createElement('a');
       a.href = objUrl;
-      a.download = filename || 'subtitles';
+      a.download = cleanFilename;
+      a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
       a.remove();
+      return { saved: true, cancelled: false, path: cleanFilename };
     } finally {
-      setTimeout(() => URL.revokeObjectURL(objUrl), 1500);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
     }
   },
 
   sendKeepaliveSave(projectId, payload) {
     const savePath = `/api/projects/${encodeURIComponent(projectId)}/save`;
     const targetUrl = this.url(savePath);
-    if (!this.isHostedOrigin && navigator.sendBeacon) {
+    if (!this.isHostedOrigin && !this.authToken && navigator.sendBeacon) {
       const ok = navigator.sendBeacon(targetUrl, new Blob([payload], { type: 'application/json' }));
       if (ok) return;
     }
@@ -201,7 +416,7 @@ const apiClient = {
       headers: { 'Content-Type': 'application/json' },
       body: payload,
       keepalive: true,
-    }).catch(() => {});
+    }).catch(() => { });
   },
 
   setConnectionState(state) {
@@ -226,12 +441,19 @@ const apiClient = {
 
     if ($('settingsConnDesc')) {
       $('settingsConnDesc').textContent = this.connected
-        ? (this.isHostedOrigin ? 'Connected to http://127.0.0.1:8000 on this device.' : 'Connected on this device.')
-        : 'Waiting to connect to http://127.0.0.1:8000.';
+        ? (this.isDesktopApp ? 'Authenticated desktop processing engine active on this device.'
+          : (this.isHostedOrigin ? 'Connected to http://127.0.0.1:8000 on this device.' : 'Connected on this device.'))
+        : (state === 'connecting' ? 'Starting local processing service and waiting for health check…'
+          : 'Waiting to connect to local processing engine.');
+    }
+    if ($('settingsHostedInstructions')) {
+      $('settingsHostedInstructions').classList.toggle('hidden', this.isDesktopApp);
     }
 
     if ($('settingsConnectBtn')) {
-      $('settingsConnectBtn').textContent = this.connected ? 'Reconnect' : 'Connect to this computer';
+      $('settingsConnectBtn').textContent = this.isDesktopApp
+        ? (this.connected ? 'Restart Service' : 'Restart & Reconnect')
+        : (this.connected ? 'Reconnect' : 'Connect to this computer');
       $('settingsConnectBtn').disabled = state === 'connecting';
     }
 
@@ -242,6 +464,10 @@ const apiClient = {
       $('connectLocalBtn').disabled = state === 'connecting';
       if ($('bannerConnectBtn')) $('bannerConnectBtn').disabled = state === 'connecting';
       $('localConnectBanner').classList.toggle('hidden', this.connected);
+    } else if (this.isDesktopApp) {
+      $('connectionPill').classList.remove('hidden');
+      $('connectLocalBtn').classList.add('hidden');
+      $('localConnectBanner').classList.add('hidden');
     } else {
       $('connectionPill').classList.add('hidden');
       $('connectLocalBtn').classList.add('hidden');
@@ -259,6 +485,10 @@ const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi']);
 let selectedFile = null;
 let selectedFileValid = false;
 let selectedFileDurationSec = null;
+let fileSelectionSeq = 0;
+let activeSubmissionSeq = 0;
+let projectNameAutoFilled = false;
+let jobInFlight = false;
 let currentJob = null;
 let currentProjectId = null;
 let currentProjectName = '';
@@ -291,12 +521,15 @@ let lastHealthSnapshot = null;
 // Internal backend defaults preserved without exposing AI configuration controls
 let backendDefaults = {
   engine: 'auto_route',
-  compute_type: 'int8_float16',
-  beam_size: 5,
+  performance_profile: 'best_quality',
+  compute_type: 'auto',
+  beam_size: 2,
   vad_filter: true,
   enable_punctuation: true,
   enable_forced_alignment: true,
 };
+let activeDownloadJobId = null;
+let downloadPollTimer = null;
 
 // ---------- Spoken Language & Mixed-Script Mapping ----------
 const LANGUAGE_LABELS = {
@@ -444,17 +677,257 @@ function populateScriptSelect(selectEl, langValue, preferredValue = null) {
   }
 }
 
-function updateGenerateButtonState() {
-  if ($('generateBtn')) {
-    $('generateBtn').disabled = !selectedFile || !selectedFileValid || (apiClient.isHostedOrigin && !apiClient.connected);
+function updateNewProjectActionStates() {
+  const errVisible = Boolean($('errorBox') && !$('errorBox').classList.contains('hidden'));
+  const hasTransientWork = Boolean(selectedFile || $('projectName')?.value?.trim() || currentJob || jobInFlight || errVisible || currentProjectId);
+  if ($('newTranscriptionBtn')) {
+    $('newTranscriptionBtn').classList.toggle('hidden', !hasTransientWork);
+  }
+  if ($('resetFormBtn')) {
+    const isDefaultLang = $('language')?.value === 'auto';
+    const isDefaultWords = $('maxWords')?.value === (uiPrefs.maxWords || '4');
+    const isDefaultEnh = $('audioEnhancement')?.value === (backendDefaults.audio_enhancement || 'auto');
+    const canReset = hasTransientWork || !isDefaultLang || !isDefaultWords || !isDefaultEnh;
+    $('resetFormBtn').disabled = !canReset;
   }
 }
 
+function updateGenerateButtonState() {
+  if ($('generateBtn')) {
+    $('generateBtn').disabled = jobInFlight || !selectedFile || !selectedFileValid || ((apiClient.isHostedOrigin || apiClient.isDesktopApp) && !apiClient.connected);
+  }
+  updateNewProjectActionStates();
+}
+
 // ---------- Connection & Config Initialization ----------
+function formatGb(gb) {
+  return typeof gb === 'number' && !Number.isNaN(gb) ? `${gb.toFixed(1)} GB` : '—';
+}
+
+function renderDesktopHardwareAndPacks(status) {
+  if (!status || typeof status !== 'object') return;
+  const hw = status.hardware || {};
+  const rt = status.runtime_profile || {};
+  const packs = status.packs || {};
+  const summary = status.summary || {};
+  const storage = status.storage || {};
+
+  const primaryGpu = hw.primary_gpu || {};
+  const caps = hw.capabilities || {};
+  const hwHeadline = primaryGpu.gpu_detected && primaryGpu.model
+    ? `${primaryGpu.model} (${primaryGpu.vram_total_mb || '?'} MB) · ${hw.physical_cores || '?'} CPU cores · ${formatGb(hw.ram_total_gb)} RAM`
+    : `${hw.processor_model || 'CPU'} · ${hw.physical_cores || '?'} cores · ${formatGb(hw.ram_total_gb)} RAM`;
+  const accelText = caps.cuda_inference_verified
+    ? 'GPU acceleration verified'
+    : (rt.reason || 'Adaptive CPU execution');
+
+  if ($('settingsHwSummary')) {
+    $('settingsHwSummary').textContent = `${hwHeadline} — ${accelText} (${rt.profile || 'balanced'}).`;
+  }
+
+  const packList = Object.values(packs);
+  const installedPacks = packList.filter((p) => p.installed).map((p) => p.label);
+  if ($('settingsPackSummary')) {
+    const reuseNote = summary.storage_saved_by_reuse_mb > 0
+      ? ` (${Math.round(summary.storage_saved_by_reuse_mb)} MB reused without duplicates)`
+      : '';
+    $('settingsPackSummary').textContent = installedPacks.length
+      ? `Ready offline: ${installedPacks.join(', ')}${reuseNote}.`
+      : 'No offline language packs installed yet. Click Manage language packs to set up.';
+  }
+
+  if ($('settingsStorageSummary') && storage.sizes_mb) {
+    $('settingsStorageSummary').textContent = `${Math.round(storage.sizes_mb.models || 0)} MB models · ${Math.round(storage.sizes_mb.projects || 0)} MB projects · ${formatGb(storage.disk_free_gb)} disk free.`;
+  }
+  if ($('settingsPathsSummary') && storage.models_dir) {
+    const deps = Array.isArray(storage.legacy_repo_dependencies) ? storage.legacy_repo_dependencies : [];
+    const depWarn = deps.length
+      ? ` · Note: ${deps.length} model(s) currently linked from repo folder`
+      : '';
+    $('settingsPathsSummary').textContent = `Models: ${storage.models_dir} · Projects: ${storage.projects_dir || '—'}${depWarn}`;
+  }
+  if ($('moveModelsDirBtn') && isTauriDesktop) {
+    $('moveModelsDirBtn').classList.remove('hidden');
+  }
+  if ($('desktopPairRow') && isTauriDesktop) {
+    $('desktopPairRow').classList.remove('hidden');
+    if ($('desktopPairDesc') && apiClient.baseUrl) {
+      $('desktopPairDesc').textContent = `Desktop sidecar active at ${apiClient.baseUrl} (token-protected loopback).`;
+    }
+  }
+
+  if ($('onboardingHwTitle')) {
+    $('onboardingHwTitle').textContent = hwHeadline;
+  }
+  if ($('onboardingHwMeta')) {
+    const profileLabel = String(rt.profile || 'best_quality').replace(/_/g, ' ');
+    $('onboardingHwMeta').textContent = `Recommended profile: ${profileLabel} · ${accelText}`;
+  }
+  if ($('onboardingHwBadge')) {
+    const ok = Boolean(caps.cuda_inference_verified || caps.coreml_verified || caps.directml_verified);
+    $('onboardingHwBadge').textContent = ok ? 'Accelerated' : 'CPU Ready';
+    $('onboardingHwBadge').classList.toggle('ready', ok);
+  }
+  if ($('onboardingStorageBox') && storage.models_dir) {
+    const totalMb = Math.round(summary.total_disk_mb || 0);
+    const savedMb = Math.round(summary.storage_saved_by_reuse_mb || 0);
+    const savedPart = savedMb > 0 ? ` · ${savedMb} MB reused from existing cache` : '';
+    $('onboardingStorageBox').textContent = `Model folder: ${storage.models_dir} · ${totalMb} MB active · ${formatGb(storage.disk_free_gb)} free${savedPart}`;
+  }
+
+  renderPackCards(packs);
+}
+
+function renderPackCards(packs) {
+  const grid = $('onboardingPacksGrid');
+  if (!grid) return;
+  const prevChecked = new Set(
+    Array.from(grid.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value)
+  );
+  grid.innerHTML = '';
+  Object.values(packs || {}).forEach((pack) => {
+    const card = document.createElement('label');
+    card.className = `pack-card${pack.installed ? ' installed' : ''}`;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = pack.id;
+    cb.disabled = Boolean(pack.installed);
+    cb.checked = Boolean(pack.installed) || prevChecked.has(pack.id) || (prevChecked.size === 0 && !pack.installed && pack.id !== 'hinglish');
+
+    const body = document.createElement('div');
+    body.className = 'pack-card-body';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'pack-card-head';
+    const title = document.createElement('strong');
+    title.textContent = pack.label;
+    const badge = document.createElement('span');
+    badge.className = `pack-status-badge${pack.installed ? ' ready' : ''}`;
+    badge.textContent = pack.installed ? 'Installed' : `~${Math.round(pack.download_required_mb || 0)} MB`;
+    titleRow.appendChild(title);
+    titleRow.appendChild(badge);
+
+    const desc = document.createElement('p');
+    desc.className = 'pack-card-desc';
+    desc.textContent = pack.description || '';
+
+    body.appendChild(titleRow);
+    body.appendChild(desc);
+    card.appendChild(cb);
+    card.appendChild(body);
+    grid.appendChild(card);
+  });
+}
+
+function openOnboardingModal() {
+  if ($('onboardingModal')) $('onboardingModal').classList.remove('hidden');
+}
+
+function closeOnboardingModal() {
+  if ($('onboardingModal')) $('onboardingModal').classList.add('hidden');
+}
+
+async function refreshDesktopSetupStatus({ autoOpenIfNeeded = false } = {}) {
+  if (!apiClient.connected && apiClient.isHostedOrigin) return null;
+  try {
+    const status = await apiClient.getJson('/api/onboarding/status');
+    renderDesktopHardwareAndPacks(status);
+    if (autoOpenIfNeeded && status.needs_onboarding) {
+      openOnboardingModal();
+    }
+    return status;
+  } catch (err) {
+    recordDeveloperLog(`Setup status check failed: ${err.message}`);
+    return null;
+  }
+}
+
+let desktopMonitorTimer = null;
+
+function ensureDesktopMonitor() {
+  if (!isTauriDesktop || desktopMonitorTimer) return;
+  desktopMonitorTimer = setInterval(async () => {
+    try {
+      const conn = await invokeTauri('get_backend_connection');
+      if (!conn) return;
+      if (conn.status === 'crashed' || conn.status === 'stopped' || conn.status === 'not_started') {
+        if (apiClient.connected) {
+          apiClient.setConnectionState('disconnected');
+          const msg = conn.last_error
+            ? `Backend process unexpectedly stopped: ${conn.last_error}`
+            : 'Backend process unexpectedly stopped.';
+          if ($('settingsConnDesc')) $('settingsConnDesc').textContent = msg;
+          showError(msg, false);
+        }
+      }
+    } catch (_) { }
+  }, 5000);
+}
+
+async function waitForTauriBackendReady(maxWaitMs = 45000, { restartIfStopped = false } = {}) {
+  const start = Date.now();
+  let lastConn = null;
+  let restarted = false;
+
+  while (Date.now() - start < maxWaitMs) {
+    try {
+      let conn = await invokeTauri('get_backend_connection');
+      if (restartIfStopped && !restarted && conn) {
+        restarted = true;
+        conn = await invokeTauri('restart_backend');
+      }
+      lastConn = conn;
+      if (conn) {
+        if (conn.status === 'not_started') {
+          throw new Error(`Backend not started: ${conn.last_error || 'Sidecar executable missing or failed to launch.'}`);
+        }
+        if (conn.status === 'crashed') {
+          const detail = conn.last_error || (conn.log_path ? `Log: ${conn.log_path}` : `Exit code: ${conn.exit_code}`);
+          throw new Error(`Backend startup failed: ${detail}`);
+        }
+        if (conn.status === 'stopped') {
+          throw new Error('Backend process unexpectedly stopped.');
+        }
+        if (conn.base_url) {
+          apiClient.setDesktopBackend(conn.base_url, conn.token || '');
+          if ($('onboardingBrowseImportBtn')) {
+            $('onboardingBrowseImportBtn').classList.remove('hidden');
+          }
+          if (conn.status === 'ready') {
+            return conn;
+          }
+          try {
+            const probe = await apiClient.getJson('/api/health', { allowDisconnected: true, timeoutMs: 3000 });
+            if (probe && probe.status === 'ok') {
+              return conn;
+            }
+          } catch (_) {
+            // Sidecar process is still starting up on the assigned loopback port.
+          }
+        }
+      }
+    } catch (err) {
+      if (/^(Backend not started|Backend startup failed|Backend process unexpectedly stopped)/.test(String(err?.message || ''))) {
+        throw err;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
+  if (lastConn && !lastConn.base_url) {
+    throw new Error('Backend health check timed out waiting for the local service address.');
+  }
+  throw new Error('Backend health check timed out before the local service responded.');
+}
+
 async function connectToLocalBackend({ userInitiated = false } = {}) {
   $('errorBox').classList.add('hidden');
   apiClient.setConnectionState('connecting');
   try {
+    if (isTauriDesktop) {
+      await waitForTauriBackendReady(45000, { restartIfStopped: userInitiated });
+      ensureDesktopMonitor();
+    }
     if (userInitiated && apiClient.isHostedOrigin) {
       const permState = await apiClient.checkLocalNetworkPermission();
       if (permState === 'denied') {
@@ -464,11 +937,16 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
       }
     }
 
-    const h = await apiClient.getJson('/api/health', { allowDisconnected: true });
+    const h = await apiClient.getJson('/api/health', { allowDisconnected: true, timeoutMs: 8000 });
     if (!h || h.status !== 'ok') {
-      throw new Error('Unexpected response from local backend health check.');
+      throw new Error('API request failed: unexpected response from local backend health check.');
     }
     lastHealthSnapshot = h;
+    apiClient.hadHealthySession = true;
+    if (h.desktop_mode && isTauriDesktop) {
+      apiClient.isDesktopApp = true;
+      apiClient.isHostedOrigin = false;
+    }
     apiClient.setConnectionState('connected');
 
     const cfg = await apiClient.getJson('/api/config');
@@ -477,19 +955,25 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
       populateScriptSelect($('scriptMode'), $('language').value, $('scriptMode').value);
     }
     const s = cfg.settings || {};
+    const resolvedPerf = s.performance_profile || uiPrefs.performanceProfile || 'best_quality';
     backendDefaults = {
-      engine: s.engine || 'auto_route',
-      compute_type: s.compute_type || 'int8_float16',
-      beam_size: s.beam_size || 5,
+      engine: 'auto_route',
+      performance_profile: resolvedPerf,
+      compute_type: s.compute_type || 'auto',
+      beam_size: s.beam_size || 2,
       vad_filter: typeof s.vad_filter === 'boolean' ? s.vad_filter : true,
       enable_punctuation: typeof s.enable_punctuation === 'boolean' ? s.enable_punctuation : true,
       enable_forced_alignment: typeof s.enable_forced_alignment === 'boolean' ? s.enable_forced_alignment : true,
     };
+    if ($('prefPerfProfile') && $('prefPerfProfile').querySelector(`option[value="${resolvedPerf}"]`)) {
+      $('prefPerfProfile').value = resolvedPerf;
+    }
     if (s.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${s.audio_enhancement}"]`)) {
       $('audioEnhancement').value = s.audio_enhancement;
     }
 
     renderDiagnosticsHealthFallback();
+    await refreshDesktopSetupStatus({ autoOpenIfNeeded: !userInitiated && Boolean(h.desktop_mode && isTauriDesktop) });
 
     if (window.location.hash && window.location.hash.startsWith('#project=') && !currentProjectId) {
       await routeFromHash();
@@ -499,6 +983,9 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
   } catch (err) {
     apiClient.setConnectionState('disconnected');
     recordDeveloperLog(`Connection failed: ${err.message}`);
+    if ($('settingsConnDesc') && apiClient.isDesktopApp) {
+      $('settingsConnDesc').textContent = err.message;
+    }
     if ($('localConnectMessage') && apiClient.isHostedOrigin) {
       $('localConnectMessage').textContent = err.message;
     }
@@ -508,12 +995,33 @@ async function connectToLocalBackend({ userInitiated = false } = {}) {
   }
 }
 
+function parseInitialHostedPairing() {
+  if (!apiClient.isHostedOrigin) return false;
+  try {
+    const hashParams = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+    const queryParams = new URLSearchParams(window.location.search || '');
+    const backendRaw = hashParams.get('backend') || queryParams.get('backend') || hashParams.get('port') || queryParams.get('port');
+    const tokenRaw = hashParams.get('token') || '';
+    if (backendRaw) {
+      apiClient.setHostedBackend(backendRaw, tokenRaw);
+      if (window.location.hash.includes('backend=') || window.location.hash.includes('token=')) {
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      return Boolean(tokenRaw);
+    }
+  } catch (err) {
+    recordDeveloperLog(`Ignored invalid backend pairing parameter: ${err.message}`);
+  }
+  return false;
+}
+
 async function initApp() {
   applyTheme(uiPrefs.theme);
   $('prefTheme').value = uiPrefs.theme;
   $('prefMaxWords').value = uiPrefs.maxWords;
   $('prefWritingStyle').value = uiPrefs.writingStyle;
   $('prefExportFormat').value = uiPrefs.exportFormat;
+  if ($('prefPerfProfile')) $('prefPerfProfile').value = uiPrefs.performanceProfile || 'best_quality';
   $('devModeToggle').checked = Boolean(uiPrefs.devMode);
   $('devDiagnosticsSection').classList.toggle('hidden', !uiPrefs.devMode);
   applyProjectsViewMode(uiPrefs.projectsView || 'list', false);
@@ -523,7 +1031,15 @@ async function initApp() {
   populateScriptSelect($('scriptMode'), $('language').value);
 
   if (apiClient.isHostedOrigin) {
-    apiClient.setConnectionState('disconnected');
+    const autoPaired = parseInitialHostedPairing();
+    if ($('hostedBackendInput')) $('hostedBackendInput').value = apiClient.baseUrl || LOCAL_BACKEND_ORIGIN;
+    if ($('settingsHostedBackendInput')) $('settingsHostedBackendInput').value = apiClient.baseUrl || LOCAL_BACKEND_ORIGIN;
+    if ($('hostedPairRow')) $('hostedPairRow').classList.remove('hidden');
+    if (autoPaired) {
+      await connectToLocalBackend({ userInitiated: true });
+    } else {
+      apiClient.setConnectionState('disconnected');
+    }
   } else {
     await connectToLocalBackend({ userInitiated: false });
   }
@@ -610,7 +1126,7 @@ async function routeFromHash() {
     await navigateTo('settings', false);
     return;
   }
-  if (apiClient.isHostedOrigin && !apiClient.connected) {
+  if ((apiClient.isHostedOrigin || apiClient.isDesktopApp) && !apiClient.connected) {
     setActiveNav(h === '#projects' ? 'projects' : 'new');
     return;
   }
@@ -633,9 +1149,18 @@ window.addEventListener('hashchange', routeFromHash);
 $('navNew').addEventListener('click', (e) => { e.preventDefault(); navigateTo('new'); });
 $('navProjects').addEventListener('click', (e) => { e.preventDefault(); navigateTo('projects'); });
 $('navSettings').addEventListener('click', (e) => { e.preventDefault(); navigateTo('settings'); });
-$('projectsNewBtn').addEventListener('click', () => navigateTo('new'));
-$('emptyNewBtn').addEventListener('click', () => navigateTo('new'));
+$('projectsNewBtn').addEventListener('click', () => { startNewTranscription({ resetConfig: false }); });
+$('emptyNewBtn').addEventListener('click', () => { startNewTranscription({ resetConfig: false }); });
 $('backToProjectsBtn').addEventListener('click', () => navigateTo('projects'));
+if ($('editorNewTranscriptionBtn')) {
+  $('editorNewTranscriptionBtn').addEventListener('click', () => { startNewTranscription({ resetConfig: false }); });
+}
+if ($('newTranscriptionBtn')) {
+  $('newTranscriptionBtn').addEventListener('click', () => { startNewTranscription({ resetConfig: false }); });
+}
+if ($('resetFormBtn')) {
+  $('resetFormBtn').addEventListener('click', () => { resetNewProjectForm({ resetConfig: true, cancelRunning: true, clearError: true }); });
+}
 
 // ---------- Upload Area (New Project) ----------
 function formatBytes(bytes) {
@@ -670,29 +1195,118 @@ function probeSelectedFileDuration(file, isVideo) {
   });
 }
 
-function clearSelectedFile() {
+function clearSelectedFile({ clearError = true, preserveAutoName = false } = {}) {
+  fileSelectionSeq += 1;
   selectedFile = null;
   selectedFileValid = false;
   selectedFileDurationSec = null;
   $('fileInput').value = '';
   $('fileLabel').textContent = '';
   $('selectedFileMeta').textContent = '—';
+  if (!preserveAutoName && projectNameAutoFilled) {
+    $('projectName').value = '';
+    projectNameAutoFilled = false;
+  }
   $('dropzoneEmpty').classList.remove('hidden');
   $('fileSelectedCard').classList.add('hidden');
+  $('progressFilename').textContent = '—';
+  $('progressDuration').textContent = '—';
+  setProgress(0, 'Preparing subtitles', 'Reading media file…');
+  if (clearError) $('errorBox').classList.add('hidden');
   updateCreateSummary();
   updateGenerateButtonState();
 }
 
+async function cancelActiveJobIfRunning() {
+  activeSubmissionSeq += 1;
+  if (pollHandle) {
+    clearInterval(pollHandle);
+    pollHandle = null;
+  }
+  const activeJobId = currentJob;
+  const wasRunning = jobInFlight;
+  currentJob = null;
+  jobInFlight = false;
+  if (activeJobId && wasRunning) {
+    try {
+      await apiClient.postJson(`/api/jobs/${encodeURIComponent(activeJobId)}/cancel`, {});
+    } catch (_) { }
+  }
+}
+
+async function resetNewProjectForm({ resetConfig = true, cancelRunning = true, clearError = true } = {}) {
+  if (cancelRunning) {
+    await cancelActiveJobIfRunning();
+  } else {
+    if (pollHandle) {
+      clearInterval(pollHandle);
+      pollHandle = null;
+    }
+    currentJob = null;
+    jobInFlight = false;
+  }
+  clearSelectedFile({ clearError, preserveAutoName: false });
+  $('projectName').value = '';
+  projectNameAutoFilled = false;
+  if (resetConfig) {
+    $('language').value = 'auto';
+    $('maxWords').value = uiPrefs.maxWords || '4';
+    if ($('audioEnhancement').querySelector(`option[value="${backendDefaults.audio_enhancement || 'auto'}"]`)) {
+      $('audioEnhancement').value = backendDefaults.audio_enhancement || 'auto';
+    } else {
+      $('audioEnhancement').value = 'auto';
+    }
+    populateScriptSelect($('scriptMode'), 'auto');
+  }
+  updateCreateSummary();
+  updateGenerateButtonState();
+}
+
+async function startNewTranscription({ resetConfig = false } = {}) {
+  await flushPendingSave();
+  releaseMediaHandles();
+  currentProjectId = null;
+  currentProjectName = '';
+  currentProjectLanguage = 'auto';
+  currentProjectDetectedLanguage = '';
+  currentDurationSec = 0;
+  hasUnsavedChanges = false;
+  latestSaveSeq = 0;
+  undoStack = [];
+  redoStack = [];
+  selectedWordLoc = null;
+  waveformPeaks = [];
+  segments = [];
+  lastActiveCueIdx = -1;
+  updateUndoButtons();
+  if ($('wordInspector')) $('wordInspector').classList.add('hidden');
+  if ($('liveCaption')) $('liveCaption').textContent = '—';
+  if ($('previewTimeReadout')) $('previewTimeReadout').textContent = '00:00.0 / 00:00.0';
+  await resetNewProjectForm({ resetConfig, cancelRunning: true, clearError: true });
+  history.replaceState(null, '', '#workspace');
+  setActiveNav('new');
+}
+
 async function setFile(file) {
   if (!file) return;
+  if (jobInFlight || pollHandle) {
+    await cancelActiveJobIfRunning();
+  }
   const ext = getFileExtension(file.name);
   if (!SUPPORTED_EXTS.has(ext)) {
-    clearSelectedFile();
+    clearSelectedFile({ clearError: false });
     showError(`Unsupported file format (${ext || 'unknown'}). Upload MP4, MOV, MKV, WEBM, AVI, MP3, WAV, M4A, AAC, FLAC, or OGG.`, false);
     return;
   }
 
+  const seq = ++fileSelectionSeq;
+  currentJob = null;
+  jobInFlight = false;
   $('errorBox').classList.add('hidden');
+  $('progressFilename').textContent = file.name;
+  $('progressDuration').textContent = 'Measuring…';
+  setProgress(0, 'Preparing subtitles', 'Reading media file…');
+
   selectedFile = file;
   selectedFileValid = true;
   selectedFileDurationSec = null;
@@ -706,14 +1320,15 @@ async function setFile(file) {
   $('dropzoneEmpty').classList.add('hidden');
   $('fileSelectedCard').classList.remove('hidden');
 
-  if (!$('projectName').value.trim()) {
+  if (!$('projectName').value.trim() || projectNameAutoFilled) {
     $('projectName').value = file.name.replace(/\.[^/.]+$/, '');
+    projectNameAutoFilled = true;
   }
   updateCreateSummary();
   updateGenerateButtonState();
 
   const dur = await probeSelectedFileDuration(file, isVideo);
-  if (selectedFile === file && dur !== null && dur > 0) {
+  if (seq === fileSelectionSeq && selectedFile === file && dur !== null && dur > 0) {
     selectedFileDurationSec = dur;
     $('selectedFileMeta').textContent = `${formatBytes(file.size)} · ${formatDuration(dur)}`;
     updateCreateSummary();
@@ -722,24 +1337,37 @@ async function setFile(file) {
 
 $('dropzone').addEventListener('click', (e) => {
   if (e.target.closest('#replaceMediaBtn') || e.target.closest('#removeMediaBtn')) return;
-  if (!selectedFile) $('fileInput').click();
+  if (!selectedFile) {
+    $('fileInput').value = '';
+    $('fileInput').click();
+  }
 });
 $('dropzone').addEventListener('keydown', (e) => {
   if ((e.key === 'Enter' || e.key === ' ') && e.target === $('dropzone')) {
     e.preventDefault();
+    $('fileInput').value = '';
     $('fileInput').click();
   }
 });
 $('fileInput').addEventListener('change', (e) => {
   if (e.target.files && e.target.files[0]) setFile(e.target.files[0]);
 });
-$('replaceMediaBtn').addEventListener('click', (e) => {
+$('replaceMediaBtn').addEventListener('click', async (e) => {
   e.stopPropagation();
+  if (jobInFlight || pollHandle) {
+    await cancelActiveJobIfRunning();
+  }
+  $('fileInput').value = '';
   $('fileInput').click();
 });
-$('removeMediaBtn').addEventListener('click', (e) => {
+$('removeMediaBtn').addEventListener('click', async (e) => {
   e.stopPropagation();
+  await cancelActiveJobIfRunning();
   clearSelectedFile();
+});
+$('projectName').addEventListener('input', () => {
+  projectNameAutoFilled = false;
+  updateNewProjectActionStates();
 });
 
 const dz = $('dropzone');
@@ -751,12 +1379,21 @@ dz.addEventListener('drop', (e) => {
 
 $('language').addEventListener('change', () => {
   populateScriptSelect($('scriptMode'), $('language').value);
+  updateNewProjectActionStates();
 });
 $('scriptMode').addEventListener('change', () => {
   updateScriptModeHint();
   updateCreateSummary();
+  updateNewProjectActionStates();
 });
-$('maxWords').addEventListener('change', updateCreateSummary);
+$('maxWords').addEventListener('change', () => {
+  updateCreateSummary();
+  updateNewProjectActionStates();
+});
+$('audioEnhancement').addEventListener('change', () => {
+  updateCreateSummary();
+  updateNewProjectActionStates();
+});
 
 // ---------- Auto-Save, Undo & Redo ----------
 function cloneSegments(list) {
@@ -906,14 +1543,14 @@ function getSortedFilteredProjects(projects, query) {
   const q = String(query || '').trim().toLowerCase();
   const filtered = q
     ? projects.filter((p) => {
-        const hay = [
-          p.name,
-          p.original_filename,
-          formatLanguageLabel(p.requested_language || p.language),
-          formatScriptModeLabel(p.script_mode),
-        ].join(' ').toLowerCase();
-        return hay.includes(q);
-      })
+      const hay = [
+        p.name,
+        p.original_filename,
+        formatLanguageLabel(p.requested_language || p.language),
+        formatScriptModeLabel(p.script_mode),
+      ].join(' ').toLowerCase();
+      return hay.includes(q);
+    })
     : [...projects];
 
   const sortMode = $('projectSort') ? $('projectSort').value : 'updated_desc';
@@ -1356,7 +1993,7 @@ async function loadWaveform(projectId) {
     waveformPeaks = Array.isArray(data.peaks) ? data.peaks : [];
     if (data.duration) currentDurationSec = Number(data.duration);
     drawTimeline();
-  } catch (_) {}
+  } catch (_) { }
 }
 
 async function openProject(projectId, touch = true, updateHash = true) {
@@ -1408,9 +2045,6 @@ async function openProject(projectId, touch = true, updateHash = true) {
     populateScriptSelect($('liveScriptMode'), reqLang, scriptMode);
     $('liveMaxWords').value = maxWords;
     if ($('liveCandidate').querySelector(`option[value="${candidate}"]`)) $('liveCandidate').value = candidate;
-    if (pSettings.audio_enhancement && $('audioEnhancement').querySelector(`option[value="${pSettings.audio_enhancement}"]`)) {
-      $('audioEnhancement').value = pSettings.audio_enhancement;
-    }
 
     const warnBanner = $('projectWarningBanner');
     if (proj.warnings && proj.warnings.length) {
@@ -1488,29 +2122,25 @@ function setProgress(value, title, message) {
 }
 
 $('cancelJobBtn').addEventListener('click', async () => {
-  if (!currentJob) {
-    setActiveNav('new');
-    updateGenerateButtonState();
-    return;
-  }
   $('cancelJobBtn').disabled = true;
-  if (pollHandle) { clearInterval(pollHandle); pollHandle = null; }
-  try {
-    await apiClient.postJson(`/api/jobs/${encodeURIComponent(currentJob)}/cancel`, {});
-  } catch (_) {}
-  currentJob = null;
+  const cancelPromise = cancelActiveJobIfRunning();
+  setProgress(0, 'Preparing subtitles', 'Reading media file…');
   history.replaceState(null, '', '#workspace');
   setActiveNav('new');
   updateGenerateButtonState();
+  await cancelPromise;
 });
 
 $('generateBtn').addEventListener('click', async () => {
-  if (!selectedFile || !selectedFileValid) return;
+  if (!selectedFile || !selectedFileValid || jobInFlight) return;
   if (apiClient.isHostedOrigin && !apiClient.connected) {
     showError('Connect to this computer before generating subtitles.', false);
     return;
   }
   await flushPendingSave();
+  releaseMediaHandles();
+  const subSeq = ++activeSubmissionSeq;
+  jobInFlight = true;
   $('generateBtn').disabled = true;
   $('errorBox').classList.add('hidden');
   $('progressFilename').textContent = selectedFile.name;
@@ -1519,11 +2149,13 @@ $('generateBtn').addEventListener('click', async () => {
   setActiveNav('progress');
   setProgress(2, 'Creating project', 'Preparing media file…');
 
+  const fileForUpload = selectedFile;
   const form = new FormData();
-  form.append('file', selectedFile);
+  form.append('file', fileForUpload);
   form.append('project_name', $('projectName').value.trim());
   form.append('language', $('language').value);
   form.append('engine', backendDefaults.engine);
+  form.append('performance_profile', ($('prefPerfProfile') ? $('prefPerfProfile').value : '') || backendDefaults.performance_profile || 'best_quality');
   form.append('compare_models', backendDefaults.engine === 'compare' ? 'true' : 'false');
   form.append('script_mode', $('scriptMode').value);
   form.append('audio_enhancement', $('audioEnhancement').value);
@@ -1536,6 +2168,12 @@ $('generateBtn').addEventListener('click', async () => {
 
   try {
     const data = await apiClient.postForm('/api/transcribe', form);
+    if (subSeq !== activeSubmissionSeq) {
+      if (data?.job_id) {
+        apiClient.postJson(`/api/jobs/${encodeURIComponent(data.job_id)}/cancel`, {}).catch(() => { });
+      }
+      return;
+    }
     currentJob = data.job_id;
     currentProjectId = data.project_id || null;
     currentProjectName = data.project_name || $('projectName').value.trim();
@@ -1544,6 +2182,9 @@ $('generateBtn').addEventListener('click', async () => {
     pollHandle = setInterval(checkJob, 900);
     checkJob();
   } catch (err) {
+    if (subSeq !== activeSubmissionSeq) return;
+    jobInFlight = false;
+    currentJob = null;
     showError(err.message, false);
     setActiveNav('new');
     updateGenerateButtonState();
@@ -1552,8 +2193,11 @@ $('generateBtn').addEventListener('click', async () => {
 
 async function checkJob() {
   if (!currentJob) return;
+  const capturedJobId = currentJob;
+  const capturedSeq = activeSubmissionSeq;
   try {
-    const job = await apiClient.getJson(`/api/jobs/${encodeURIComponent(currentJob)}`);
+    const job = await apiClient.getJson(`/api/jobs/${encodeURIComponent(capturedJobId)}`);
+    if (!currentJob || currentJob !== capturedJobId || activeSubmissionSeq !== capturedSeq) return;
     const friendly = formatFriendlyProgressMessage(job.message, job.progress || 0);
     if (job.message) recordDeveloperLog(`Job ${currentJob}: [${job.progress || 0}%] ${job.message}`);
     if (job.filename) $('progressFilename').textContent = job.filename;
@@ -1565,6 +2209,11 @@ async function checkJob() {
     if (job.status === 'completed') {
       clearInterval(pollHandle);
       pollHandle = null;
+      jobInFlight = false;
+      currentJob = null;
+      clearSelectedFile({ clearError: true, preserveAutoName: false });
+      $('projectName').value = '';
+      projectNameAutoFilled = false;
       updateGenerateButtonState();
       if (job.project_id) {
         await openProject(job.project_id, false, true);
@@ -1581,19 +2230,29 @@ async function checkJob() {
     } else if (job.status === 'cancelled') {
       clearInterval(pollHandle);
       pollHandle = null;
+      jobInFlight = false;
+      currentJob = null;
+      setProgress(0, 'Preparing subtitles', 'Reading media file…');
       setActiveNav('new');
       updateGenerateButtonState();
     } else if (job.status === 'error') {
       clearInterval(pollHandle);
       pollHandle = null;
+      jobInFlight = false;
+      currentJob = null;
+      setProgress(0, 'Preparing subtitles', 'Reading media file…');
       showError(job.message || 'Subtitle generation failed.', false);
       setActiveNav('new');
       updateGenerateButtonState();
     }
   } catch (err) {
+    if (!currentJob || currentJob !== capturedJobId || activeSubmissionSeq !== capturedSeq) return;
     clearInterval(pollHandle);
     pollHandle = null;
+    jobInFlight = false;
+    currentJob = null;
     showError(err.message, false);
+    setActiveNav('new');
     updateGenerateButtonState();
   }
 }
@@ -1699,7 +2358,7 @@ function seekPlayer(seconds, autoPlay = true) {
   const active = getActiveMedia();
   if (active && active.src) {
     active.currentTime = Math.max(0, Number(seconds) || 0);
-    if (autoPlay) active.play().catch(() => {});
+    if (autoPlay) active.play().catch(() => { });
     $('timelineTimecode').textContent = timecode(active.currentTime);
     drawTimeline();
   }
@@ -2527,18 +3186,38 @@ $('devApplyCandidateBtn').addEventListener('click', async () => {
 
 $('exportBtn').addEventListener('click', async () => {
   if ((!currentProjectId && !currentJob) || isExporting) return;
+  if (!Array.isArray(segments) || segments.length === 0) {
+    showError('There are no subtitle cues to export yet.', false);
+    return;
+  }
+  if ($('errorBox')) $('errorBox').classList.add('hidden');
   isExporting = true;
   $('exportBtn').disabled = true;
   try {
+    if (document.activeElement && document.activeElement !== $('exportBtn') && typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur();
+    }
     await flushPendingSave();
-    const format = $('exportFormat').value;
+    const format = $('exportFormat').value || 'srt';
+    const baseName = apiClient.sanitizeFilename(currentProjectName || 'subtitles', 'subtitles');
+    const targetName = baseName.toLowerCase().endsWith(`.${format}`) ? baseName : `${baseName}.${format}`;
     const endpoint = currentProjectId
       ? `/api/projects/${encodeURIComponent(currentProjectId)}/export`
       : `/api/jobs/${encodeURIComponent(currentJob)}/export`;
     const data = await apiClient.postJson(endpoint, { segments, format });
-    await apiClient.downloadFile(data.download_url, `${currentProjectName || 'subtitles'}.${format}`);
+    const outcome = await apiClient.downloadFile(data.download_url, targetName);
+    if (outcome?.saved) {
+      const savedBase = String(outcome.path || targetName).split(/[\\/]/).pop() || targetName;
+      setSaveState('saved', `Exported ${savedBase}`);
+      setTimeout(() => {
+        if (!hasUnsavedChanges && $('saveStatusText')?.textContent?.startsWith('Exported ')) {
+          setSaveState('saved', 'Saved');
+        }
+      }, 4500);
+    }
   } catch (err) {
-    showError(err.message, false);
+    setSaveState('error', 'Export failed');
+    showError(err.message || 'Could not export subtitle file.', false);
   } finally {
     isExporting = false;
     $('exportBtn').disabled = false;
@@ -2571,14 +3250,253 @@ $('prefExportFormat').addEventListener('change', () => {
   $('exportFormat').value = val;
 });
 
+$('prefPerfProfile').addEventListener('change', async () => {
+  const val = $('prefPerfProfile').value;
+  saveUiPrefs({ performanceProfile: val });
+  backendDefaults.performance_profile = val;
+  if (apiClient.connected || !apiClient.isHostedOrigin) {
+    try {
+      const cfg = await apiClient.getJson('/api/config');
+      const nextSettings = { ...(cfg.settings || {}), engine: 'auto_route', performance_profile: val };
+      await apiClient.postJson('/api/config', nextSettings);
+      await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+    } catch (err) {
+      recordDeveloperLog(`Profile update failed: ${err.message}`);
+    }
+  }
+});
+
+async function runHardwareVerification(btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    await apiClient.postJson('/api/hardware/smoke-test', {});
+    await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+  } catch (err) {
+    showError(err.message, false);
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+$('verifyHwBtn').addEventListener('click', () => runHardwareVerification($('verifyHwBtn')));
+$('onboardingVerifyHwBtn').addEventListener('click', () => runHardwareVerification($('onboardingVerifyHwBtn')));
+
+$('openOnboardingBtn').addEventListener('click', async () => {
+  openOnboardingModal();
+  await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+});
+
+$('cleanCacheBtn').addEventListener('click', async () => {
+  $('cleanCacheBtn').disabled = true;
+  try {
+    await apiClient.postJson('/api/storage/cleanup', {});
+    await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+  } catch (err) {
+    showError(err.message, false);
+  } finally {
+    $('cleanCacheBtn').disabled = false;
+  }
+});
+
+$('onboardingCloseBtn').addEventListener('click', () => closeOnboardingModal());
+
+$('onboardingContinueBtn').addEventListener('click', async () => {
+  try {
+    await apiClient.postJson('/api/onboarding/complete', {});
+  } catch (_) {
+    // Allow continuing even if offline/disconnected in browser preview
+  }
+  closeOnboardingModal();
+});
+
+$('onboardingBrowseImportBtn').addEventListener('click', async () => {
+  if (!isTauriDesktop) return;
+  try {
+    const picked = await invokeTauri('pick_model_folder');
+    if (picked) {
+      $('onboardingImportPath').value = picked;
+    }
+  } catch (err) {
+    recordDeveloperLog(`Folder picker failed: ${err.message}`);
+  }
+});
+
+$('onboardingImportBtn').addEventListener('click', async () => {
+  const folderPath = $('onboardingImportPath').value.trim();
+  const resBox = $('onboardingImportResult');
+  if (!folderPath) {
+    resBox.textContent = 'Enter or select a folder path first.';
+    resBox.classList.remove('hidden');
+    return;
+  }
+  $('onboardingImportBtn').disabled = true;
+  resBox.textContent = 'Scanning & verifying model files…';
+  resBox.classList.remove('hidden');
+  try {
+    const res = await apiClient.postJson('/api/models/import', {
+      folder_path: folderPath,
+      copy_into_cache: Boolean($('onboardingCopyImport').checked),
+      verify_load: false,
+    });
+    const impCount = (res.imported || []).length;
+    const skipCount = (res.skipped_already_installed || []).length;
+    const modeLabel = $('onboardingCopyImport').checked ? 'copied into app folder' : 'registered in place (no duplicate copy)';
+    resBox.textContent = `Imported ${impCount} model(s) (${modeLabel}); ${skipCount} already installed.`;
+    await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+  } catch (err) {
+    resBox.textContent = err.message;
+  } finally {
+    $('onboardingImportBtn').disabled = false;
+  }
+});
+
+async function pollModelDownload(jobId) {
+  try {
+    const job = await apiClient.getJson(`/api/models/downloads/${encodeURIComponent(jobId)}`);
+    const pct = Math.max(0, Math.min(100, Number(job.progress || 0)));
+    $('onboardingProgressFill').style.width = `${pct}%`;
+    $('onboardingProgressText').textContent = job.message || `${Math.round(pct)}%`;
+    if (job.status === 'completed' || job.status === 'error' || job.status === 'cancelled') {
+      if (downloadPollTimer) {
+        clearInterval(downloadPollTimer);
+        downloadPollTimer = null;
+      }
+      activeDownloadJobId = null;
+      $('onboardingInstallBtn').disabled = false;
+      $('onboardingCancelDlBtn').disabled = false;
+      await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+      if (job.status === 'error') {
+        $('onboardingProgressText').textContent = job.error || 'Download failed.';
+      }
+    }
+  } catch (err) {
+    recordDeveloperLog(`Download status poll error: ${err.message}`);
+  }
+}
+
+$('onboardingInstallBtn').addEventListener('click', async () => {
+  const checked = Array.from($('onboardingPacksGrid').querySelectorAll('input[type="checkbox"]:checked'))
+    .filter((cb) => !cb.disabled)
+    .map((cb) => cb.value);
+  if (!checked.length) {
+    try {
+      await apiClient.postJson('/api/onboarding/complete', {});
+    } catch (_) { }
+    closeOnboardingModal();
+    return;
+  }
+  $('onboardingInstallBtn').disabled = true;
+  $('onboardingProgressWrap').classList.remove('hidden');
+  $('onboardingProgressFill').style.width = '2%';
+  $('onboardingProgressText').textContent = 'Starting language pack setup…';
+  try {
+    const started = await apiClient.postJson('/api/models/download', { packs: checked });
+    activeDownloadJobId = started.job_id;
+    if (downloadPollTimer) clearInterval(downloadPollTimer);
+    downloadPollTimer = setInterval(() => pollModelDownload(activeDownloadJobId), 800);
+    await pollModelDownload(activeDownloadJobId);
+  } catch (err) {
+    $('onboardingProgressText').textContent = err.message;
+    $('onboardingInstallBtn').disabled = false;
+  }
+});
+
+$('onboardingCancelDlBtn').addEventListener('click', async () => {
+  if (!activeDownloadJobId) return;
+  $('onboardingCancelDlBtn').disabled = true;
+  try {
+    await apiClient.postJson(`/api/models/downloads/${encodeURIComponent(activeDownloadJobId)}/cancel`, {});
+  } catch (_) { }
+});
+
 $('devModeToggle').addEventListener('change', () => {
   const enabled = $('devModeToggle').checked;
   saveUiPrefs({ devMode: enabled });
   $('devDiagnosticsSection').classList.toggle('hidden', !enabled);
 });
 
+function applyHostedInputSpec(sourceInputEl) {
+  if (!apiClient.isHostedOrigin || !sourceInputEl) return true;
+  const raw = sourceInputEl.value.trim();
+  try {
+    const parsed = parseHostedBackendSpec(raw || LOCAL_BACKEND_ORIGIN);
+    apiClient.setHostedBackend(parsed.baseUrl, parsed.token || apiClient.authToken);
+    return true;
+  } catch (err) {
+    showError(err.message, false);
+    return false;
+  }
+}
+
+if ($('applyHostedBackendBtn')) {
+  $('applyHostedBackendBtn').addEventListener('click', () => {
+    if (applyHostedInputSpec($('settingsHostedBackendInput'))) {
+      connectToLocalBackend({ userInitiated: true });
+    }
+  });
+}
+
+if ($('copyWebPairUrlBtn')) {
+  $('copyWebPairUrlBtn').addEventListener('click', async () => {
+    if (!isTauriDesktop) return;
+    try {
+      const conn = await invokeTauri('get_backend_connection');
+      if (!conn || !conn.base_url || !conn.token) {
+        showError('Local desktop backend is not ready to pair yet.', false);
+        return;
+      }
+      const pairUrl = `https://subtitle-studio-sepia.vercel.app/#backend=${encodeURIComponent(conn.base_url)}&token=${encodeURIComponent(conn.token)}`;
+      await navigator.clipboard.writeText(pairUrl);
+      const prevText = $('copyWebPairUrlBtn').textContent;
+      $('copyWebPairUrlBtn').textContent = 'Copied!';
+      setTimeout(() => {
+        if ($('copyWebPairUrlBtn')) $('copyWebPairUrlBtn').textContent = prevText;
+      }, 2500);
+    } catch (err) {
+      showError(`Could not copy Vercel pairing URL: ${err.message}`, false);
+    }
+  });
+}
+
+if ($('moveModelsDirBtn')) {
+  $('moveModelsDirBtn').addEventListener('click', async () => {
+    if (!isTauriDesktop) return;
+    try {
+      const picked = await invokeTauri('pick_model_folder');
+      if (!picked) return;
+      $('moveModelsDirBtn').disabled = true;
+      $('moveModelsDirBtn').textContent = 'Moving & verifying…';
+      await apiClient.postJson('/api/storage/paths', {
+        kind: 'models',
+        dest_dir: picked,
+        copy_existing: true,
+        verify_sha256: true,
+        delete_source: false,
+      });
+      await refreshDesktopSetupStatus({ autoOpenIfNeeded: false });
+      if ($('settingsPathsSummary')) {
+        $('settingsPathsSummary').textContent += ' (Verified copy registered; original kept intact)';
+      }
+    } catch (err) {
+      showError(err.message || 'Could not update model folder.', false);
+    } finally {
+      if ($('moveModelsDirBtn')) {
+        $('moveModelsDirBtn').disabled = false;
+        $('moveModelsDirBtn').textContent = 'Change model folder';
+      }
+    }
+  });
+}
+
 [$('connectLocalBtn'), $('bannerConnectBtn'), $('settingsConnectBtn')].forEach((btn) => {
-  if (btn) btn.addEventListener('click', () => connectToLocalBackend({ userInitiated: true }));
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    if (apiClient.isHostedOrigin) {
+      const srcEl = btn === $('settingsConnectBtn') ? $('settingsHostedBackendInput') : $('hostedBackendInput');
+      if (!applyHostedInputSpec(srcEl)) return;
+    }
+    connectToLocalBackend({ userInitiated: true });
+  });
 });
 
 function showError(message, showProgress = false) {
@@ -2588,6 +3506,7 @@ function showError(message, showProgress = false) {
   if (!showProgress && !$('progressPanel').classList.contains('hidden')) {
     $('progressPanel').classList.add('hidden');
   }
+  updateNewProjectActionStates();
 }
 
 initApp();

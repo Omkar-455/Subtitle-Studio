@@ -161,7 +161,18 @@ def _get_stanza_pipeline(lang_code: str) -> Any | None:
             return _STANZA_PIPELINES[lang_code]
         if lang_code in _STANZA_FAILED_LANGS:
             return None
-        lang_dir = _STANZA_DIR / lang_code
+        stanza_dir = _STANZA_DIR
+        lang_dir = stanza_dir / lang_code
+        if not lang_dir.exists():
+            try:
+                from app.services.model_manager import resolve_model_path
+
+                reg_stanza = resolve_model_path("stanza-nlp")
+                if reg_stanza is not None and (reg_stanza / lang_code).exists():
+                    stanza_dir = reg_stanza
+                    lang_dir = stanza_dir / lang_code
+            except Exception:
+                pass
         if not lang_dir.exists():
             _STANZA_FAILED_LANGS.add(lang_code)
             return None
@@ -175,7 +186,7 @@ def _get_stanza_pipeline(lang_code: str) -> Any | None:
 
             nlp = stanza.Pipeline(
                 lang=lang_code,
-                dir=str(_STANZA_DIR),
+                dir=str(stanza_dir),
                 processors="tokenize,pos,lemma,depparse",
                 tokenize_pretokenized=True,
                 use_gpu=False,

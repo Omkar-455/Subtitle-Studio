@@ -1,0 +1,207 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag (for manual dispatch)"
+        required: false
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install FFmpeg and Python packager dependencies
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build and smoke-test Windows backend sidecar
+        run: python packaging/build_sidecar.py --smoke-test
+
+      - name: Build Tauri Windows installers (.exe NSIS & .msi)
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: pwsh
+        run: |
+          npm install
+          $extraCfg = '{}'
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -and "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}") {
+            $extraCfg = @{ bundle = @{ createUpdaterArtifacts = $true }; plugins = @{ updater = @{ pubkey = "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}" } } } | ConvertTo-Json -Depth 4 -Compress
+          }
+          npx tauri build --config "$extraCfg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-windows-x64
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+            desktop/src-tauri/target/release/bundle/nsis/*.exe.sig
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+            desktop/src-tauri/target/release/bundle/msi/*.msi.sig
+
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install FFmpeg and Python packager dependencies
+        run: |
+          brew install ffmpeg
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build and smoke-test macOS ARM64 backend sidecar
+        run: python packaging/build_sidecar.py --smoke-test
+
+      - name: Build Tauri macOS Apple Silicon DMG & App Bundle
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          npm install
+          EXTRA_CFG='{}'
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}" ]; then
+            EXTRA_CFG="{\"bundle\":{\"createUpdaterArtifacts\":true},\"plugins\":{\"updater\":{\"pubkey\":\"${{ vars.TAURI_SIGNING_PUBLIC_KEY }}\"}}}"
+          fi
+          npx tauri build --target aarch64-apple-darwin --config "$EXTRA_CFG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-macos-arm64
+          path: |
+            desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+
+  build-macos-intel:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Install FFmpeg and Python packager dependencies
+        run: |
+          brew install ffmpeg
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build and smoke-test macOS Intel x64 backend sidecar
+        run: python packaging/build_sidecar.py --smoke-test
+
+      - name: Build Tauri macOS Intel DMG & App Bundle
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          npm install
+          EXTRA_CFG='{}'
+          if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] && [ -n "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}" ]; then
+            EXTRA_CFG="{\"bundle\":{\"createUpdaterArtifacts\":true},\"plugins\":{\"updater\":{\"pubkey\":\"${{ vars.TAURI_SIGNING_PUBLIC_KEY }}\"}}}"
+          fi
+          npx tauri build --target x86_64-apple-darwin --config "$EXTRA_CFG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-macos-intel
+          path: |
+            desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
+            desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz
+            desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+
+  publish-release:
+    needs: [build-windows-x64, build-macos-arm64, build-macos-intel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

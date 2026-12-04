@@ -83,36 +83,10 @@ def _get_conn() -> Iterator[sqlite3.Connection]:
 
 
 def init_db() -> None:
-    """Initialize SQLite project metadata schema if missing."""
-    with _get_conn() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                folder_name TEXT NOT NULL,
-                original_filename TEXT NOT NULL,
-                media_relpath TEXT,
-                is_video INTEGER NOT NULL DEFAULT 0,
-                duration REAL,
-                language TEXT,
-                requested_language TEXT,
-                engine TEXT,
-                model_name TEXT,
-                script_mode TEXT,
-                status TEXT NOT NULL,
-                cue_count INTEGER NOT NULL DEFAULT 0,
-                word_count INTEGER NOT NULL DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                last_opened_at TEXT NOT NULL,
-                last_job_id TEXT
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_projects_recent ON projects(last_opened_at DESC, updated_at DESC)"
-        )
+    """Initialize SQLite project metadata schema and additive desktop migrations if missing."""
+    from app.services.storage_manager import run_db_migrations
+
+    run_db_migrations(DB_PATH)
 
 
 def _validate_project_id(project_id: str) -> str:

@@ -72,6 +72,7 @@ class WhisperEngine(ASREngine):
         use_batched: bool = False,
         batch_size: int = 4,
         forced_language_code: str | None = None,
+        cpu_threads: int = 0,
     ) -> None:
         self.engine_id = engine_id
         self.display_name = display_name
@@ -81,10 +82,43 @@ class WhisperEngine(ASREngine):
         self.use_batched = use_batched
         self.batch_size = batch_size
         self.forced_language_code = forced_language_code
+        self.cpu_threads = cpu_threads
 
         self._lock = threading.Lock()
         self._model: WhisperModel | None = None
         self._batched: BatchedInferencePipeline | None = None
+        self._cuda_fallback_reason: str | None = None
+
+    def _is_cuda_runtime_error(self, exc: Exception) -> bool:
+        if self.device != "cuda":
+            return False
+        low = str(exc).lower()
+        return any(
+            tok in low
+            for tok in (
+                "cublas",
+                "cudnn",
+                "cudart",
+                "cufft",
+                "cuda",
+                "not found",
+                "cannot be loaded",
+                "insufficient driver",
+                "out of memory",
+                "alloc",
+            )
+        )
+
+    def _fallback_to_cpu(self, exc: Exception) -> float:
+        with self._lock:
+            self._batched = None
+            self._model = None
+            self._cuda_fallback_reason = f"CUDA runtime unavailable ({exc}); switched Whisper to CPU int8."
+            self.device = "cpu"
+            self.compute_type = "int8"
+            if self.cpu_threads <= 0:
+                self.cpu_threads = min(4, max(1, (os.cpu_count() or 4) // 2))
+        return self.load()
 
     def is_loaded(self) -> bool:
         return self._model is not None
@@ -121,16 +155,48 @@ class WhisperEngine(ASREngine):
                     if (avail_commit is not None and avail_commit < 8.0) or (isinstance(total_vram, (int, float)) and total_vram <= 4500):
                         self.compute_type = "int8"
 
+            def _load_cpu_with_mem_retry(initial_exc: Exception) -> None:
+                import gc
+
+                last_exc: Exception = initial_exc
+                cur = self.cpu_threads if self.cpu_threads > 0 else 8
+                candidates = [t for t in (4, 2, 1) if t < cur]
+                if not candidates:
+                    candidates = [1]
+                for retry_threads in candidates:
+                    gc.collect()
+                    try:
+                        self.device = "cpu"
+                        self.compute_type = "int8"
+                        self.cpu_threads = retry_threads
+                        self._model = WhisperModel(
+                            self.model_size,
+                            device="cpu",
+                            compute_type="int8",
+                            cpu_threads=retry_threads,
+                        )
+                        if self.use_batched:
+                            self._batched = BatchedInferencePipeline(model=self._model)
+                        return
+                    except Exception as r_exc:
+                        self._model = None
+                        self._batched = None
+                        last_exc = r_exc
+                        if not any(k in str(r_exc).lower() for k in ("mkl_malloc", "out of memory", "1455", "paging file", "alloc")):
+                            break
+                raise last_exc
+
             try:
-                self._model = WhisperModel(
-                    self.model_size,
-                    device=self.device,
-                    compute_type=self.compute_type,
-                )
+                load_kwargs: dict[str, Any] = {
+                    "device": self.device,
+                    "compute_type": self.compute_type,
+                }
+                if self.cpu_threads > 0:
+                    load_kwargs["cpu_threads"] = self.cpu_threads
+                self._model = WhisperModel(self.model_size, **load_kwargs)
                 if self.use_batched:
                     self._batched = BatchedInferencePipeline(model=self._model)
             except Exception as exc:
-                # Never silently fall back to CPU when CUDA fails.
                 self._model = None
                 self._batched = None
                 err_low = str(exc).lower()
@@ -149,11 +215,39 @@ class WhisperEngine(ASREngine):
                             self._batched = BatchedInferencePipeline(model=self._model)
                         return time.perf_counter() - t0
                     except Exception as retry_exc:
+                        exc = retry_exc
                         self._model = None
                         self._batched = None
+                        is_mem_err = any(k in str(exc).lower() for k in ("mkl_malloc", "out of memory", "1455", "paging file", "alloc"))
+                if self.device == "cpu" and is_mem_err:
+                    try:
+                        _load_cpu_with_mem_retry(exc)
+                        return time.perf_counter() - t0
+                    except Exception as cpu_mem_exc:
+                        exc = cpu_mem_exc
+                if self._is_cuda_runtime_error(exc):
+                    self._cuda_fallback_reason = f"CUDA runtime unavailable ({exc}); switched Whisper to CPU int8."
+                    self.device = "cpu"
+                    self.compute_type = "int8"
+                    if self.cpu_threads <= 0:
+                        self.cpu_threads = min(4, max(1, (os.cpu_count() or 4) // 2))
+                    cpu_kwargs: dict[str, Any] = {
+                        "device": "cpu",
+                        "compute_type": "int8",
+                        "cpu_threads": self.cpu_threads,
+                    }
+                    try:
+                        self._model = WhisperModel(self.model_size, **cpu_kwargs)
+                        if self.use_batched:
+                            self._batched = BatchedInferencePipeline(model=self._model)
+                        return time.perf_counter() - t0
+                    except Exception as fb_exc:
+                        if any(k in str(fb_exc).lower() for k in ("mkl_malloc", "out of memory", "1455", "paging file", "alloc")):
+                            _load_cpu_with_mem_retry(fb_exc)
+                            return time.perf_counter() - t0
                         raise RuntimeError(
-                            f"Failed to initialize {self.model_size} on cuda (int8 fallback after {exc}): {retry_exc}"
-                        ) from retry_exc
+                            f"Failed to initialize {self.model_size} on {self.device} ({self.compute_type}): {fb_exc}"
+                        ) from fb_exc
                 raise RuntimeError(
                     f"Failed to initialize {self.model_size} on {self.device} ({self.compute_type}): {exc}"
                 ) from exc
@@ -164,14 +258,28 @@ class WhisperEngine(ASREngine):
         """Run explicit language identification probe without mutating caller state."""
         self.load()
         assert self._model is not None
-        _, info = self._model.transcribe(
-            str(audio_path),
-            language=None,
-            beam_size=1,
-            vad_filter=True,
-            without_timestamps=True,
-            condition_on_previous_text=False,
-        )
+        try:
+            _, info = self._model.transcribe(
+                str(audio_path),
+                language=None,
+                beam_size=1,
+                vad_filter=True,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+            )
+        except Exception as exc:
+            if not self._is_cuda_runtime_error(exc):
+                raise
+            self._fallback_to_cpu(exc)
+            assert self._model is not None
+            _, info = self._model.transcribe(
+                str(audio_path),
+                language=None,
+                beam_size=1,
+                vad_filter=True,
+                without_timestamps=True,
+                condition_on_previous_text=False,
+            )
         return str(getattr(info, "language", "auto") or "auto"), float(getattr(info, "language_probability", 0.0) or 0.0)
 
     def _resolve_language_hint(self, language: str) -> str | None:
@@ -451,101 +559,114 @@ class WhisperEngine(ASREngine):
                 overlap_sec=0.75,
             )
 
-            for chunk_idx, chunk in enumerate(chunks):
-                if progress_cb and len(chunks) > 1:
-                    pct = 25.0 + 60.0 * (chunk.offset_sec / max(0.1, total_duration))
-                    progress_cb(pct, f"Transcribing chunk {chunk_idx + 1}/{len(chunks)} on {self.device.upper()}")
+            for attempt in range(2):
+                raw_segments = []
+                all_words = []
+                tail_recovered = False
+                vad_retried_regions = 0
+                any_unaligned = False
+                try:
+                    for chunk_idx, chunk in enumerate(chunks):
+                        if progress_cb and len(chunks) > 1:
+                            pct = 25.0 + 60.0 * (chunk.offset_sec / max(0.1, total_duration))
+                            progress_cb(pct, f"Transcribing chunk {chunk_idx + 1}/{len(chunks)} on {self.device.upper()}")
 
-                chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = self._decode_chunk_pass(
-                    chunk.path,
-                    chunk.offset_sec,
-                    chunk.duration_sec,
-                    total_duration,
-                    lang_code=lang_code,
-                    beam_size=beam_size,
-                    use_vad=vad_filter,
-                    vad_params=vad_params,
-                    tmp_dir=tmp_dir,
-                    chunk_idx=chunk_idx,
-                    progress_cb=progress_cb,
-                )
-
-                # Energy-backed VAD safety guard: never let VAD silently drop real speech!
-                if vad_filter:
-                    uncovered_empty = not chunk_words and chunk_speech_energy_active(
-                        audio_path,
-                        chunk.offset_sec,
-                        chunk.offset_sec + chunk.duration_sec,
-                        noise_floor_dbfs=quality.noise_floor_dbfs,
-                    )
-                    missing_tail = (
-                        bool(chunk_words)
-                        and (chunk.offset_sec + chunk.duration_sec - chunk_words[-1].end) > 3.0
-                        and chunk_speech_energy_active(
-                            audio_path,
-                            chunk_words[-1].end + 0.2,
-                            chunk.offset_sec + chunk.duration_sec,
-                            noise_floor_dbfs=quality.noise_floor_dbfs,
-                        )
-                    )
-                    missing_head = (
-                        bool(chunk_words)
-                        and (chunk_words[0].start - chunk.offset_sec) > 2.5
-                        and chunk_speech_energy_active(
-                            audio_path,
-                            chunk.offset_sec,
-                            chunk_words[0].start - 0.2,
-                            noise_floor_dbfs=quality.noise_floor_dbfs,
-                        )
-                    )
-                    missing_gap = len(chunk_words) >= 2 and any(
-                        (chunk_words[k + 1].start - chunk_words[k].end) > 4.0
-                        and chunk_speech_energy_active(
-                            audio_path,
-                            chunk_words[k].end + 0.3,
-                            chunk_words[k + 1].start - 0.3,
-                            noise_floor_dbfs=quality.noise_floor_dbfs,
-                        )
-                        for k in range(len(chunk_words) - 1)
-                    )
-                    if uncovered_empty or missing_tail or missing_head or missing_gap:
-                        r_segs, r_words, r_info, r_tail, r_unaligned = self._decode_chunk_pass(
+                        chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = self._decode_chunk_pass(
                             chunk.path,
                             chunk.offset_sec,
                             chunk.duration_sec,
                             total_duration,
                             lang_code=lang_code,
                             beam_size=beam_size,
-                            use_vad=False,
-                            vad_params=None,
+                            use_vad=vad_filter,
+                            vad_params=vad_params,
                             tmp_dir=tmp_dir,
                             chunk_idx=chunk_idx,
                             progress_cb=progress_cb,
                         )
-                        if len(r_words) > len(chunk_words):
-                            vad_retried_regions += 1
-                            chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = (
-                                r_segs,
-                                r_words,
-                                r_info,
-                                r_tail,
-                                r_unaligned,
+
+                        # Energy-backed VAD safety guard: never let VAD silently drop real speech!
+                        if vad_filter:
+                            uncovered_empty = not chunk_words and chunk_speech_energy_active(
+                                audio_path,
+                                chunk.offset_sec,
+                                chunk.offset_sec + chunk.duration_sec,
+                                noise_floor_dbfs=quality.noise_floor_dbfs,
                             )
+                            missing_tail = (
+                                bool(chunk_words)
+                                and (chunk.offset_sec + chunk.duration_sec - chunk_words[-1].end) > 3.0
+                                and chunk_speech_energy_active(
+                                    audio_path,
+                                    chunk_words[-1].end + 0.2,
+                                    chunk.offset_sec + chunk.duration_sec,
+                                    noise_floor_dbfs=quality.noise_floor_dbfs,
+                                )
+                            )
+                            missing_head = (
+                                bool(chunk_words)
+                                and (chunk_words[0].start - chunk.offset_sec) > 2.5
+                                and chunk_speech_energy_active(
+                                    audio_path,
+                                    chunk.offset_sec,
+                                    chunk_words[0].start - 0.2,
+                                    noise_floor_dbfs=quality.noise_floor_dbfs,
+                                )
+                            )
+                            missing_gap = len(chunk_words) >= 2 and any(
+                                (chunk_words[k + 1].start - chunk_words[k].end) > 4.0
+                                and chunk_speech_energy_active(
+                                    audio_path,
+                                    chunk_words[k].end + 0.3,
+                                    chunk_words[k + 1].start - 0.3,
+                                    noise_floor_dbfs=quality.noise_floor_dbfs,
+                                )
+                                for k in range(len(chunk_words) - 1)
+                            )
+                            if uncovered_empty or missing_tail or missing_head or missing_gap:
+                                r_segs, r_words, r_info, r_tail, r_unaligned = self._decode_chunk_pass(
+                                    chunk.path,
+                                    chunk.offset_sec,
+                                    chunk.duration_sec,
+                                    total_duration,
+                                    lang_code=lang_code,
+                                    beam_size=beam_size,
+                                    use_vad=False,
+                                    vad_params=None,
+                                    tmp_dir=tmp_dir,
+                                    chunk_idx=chunk_idx,
+                                    progress_cb=progress_cb,
+                                )
+                                if len(r_words) > len(chunk_words):
+                                    vad_retried_regions += 1
+                                    chunk_segs, chunk_words, info, chunk_tail_rec, chunk_unaligned = (
+                                        r_segs,
+                                        r_words,
+                                        r_info,
+                                        r_tail,
+                                        r_unaligned,
+                                    )
 
-                if chunk_idx == 0:
-                    detected_lang = getattr(info, "language", lang_code) or lang_code
-                    detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+                        if chunk_idx == 0:
+                            detected_lang = getattr(info, "language", lang_code) or lang_code
+                            detected_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
 
-                raw_segments.extend(chunk_segs)
-                if chunk_idx == 0:
-                    all_words.extend(chunk_words)
-                else:
-                    all_words = deduplicate_overlap_words(all_words, chunk_words, boundary_sec=chunk.core_start_sec)
+                        raw_segments.extend(chunk_segs)
+                        if chunk_idx == 0:
+                            all_words.extend(chunk_words)
+                        else:
+                            all_words = deduplicate_overlap_words(all_words, chunk_words, boundary_sec=chunk.core_start_sec)
 
-                if chunk_tail_rec:
-                    tail_recovered = True
-                if chunk_unaligned:
-                    any_unaligned = True
+                        if chunk_tail_rec:
+                            tail_recovered = True
+                        if chunk_unaligned:
+                            any_unaligned = True
+                    break
+                except Exception as exc:
+                    if attempt == 0 and self._is_cuda_runtime_error(exc):
+                        self._fallback_to_cpu(exc)
+                        continue
+                    raise
 
         transcribe_sec = time.perf_counter() - t_transcribe_start
         raw_text = " ".join(w.text for w in all_words).strip()
@@ -554,6 +675,8 @@ class WhisperEngine(ASREngine):
             f"Verified CTranslate2 backend on {self.device.upper()} ({self.compute_type}) with initial_prompt=None.",
             "English-only forced aligners are excluded for Marathi/Hindi/Hinglish.",
         ]
+        if self._cuda_fallback_reason:
+            limitations.append(self._cuda_fallback_reason)
         if tail_recovered:
             limitations.append("Recovered truncated trailing speech on dense 224-token segment.")
         if vad_retried_regions:
@@ -617,48 +740,57 @@ class WhisperEngine(ASREngine):
                 work_dir=Path(tmp_dir),
                 overlap_sec=0.75,
             )
-            for idx, chunk in enumerate(chunks):
-                segs, _ = self._model.transcribe(
-                    str(chunk.path),
-                    language="en",
-                    beam_size=1,
-                    temperature=(0.0, 0.2),
-                    initial_prompt=None,
-                    word_timestamps=True,
-                    vad_filter=vad_filter,
-                    vad_parameters=vad_params,
-                    condition_on_previous_text=False,
-                )
-                c_words: list[WordTiming] = []
-                for seg in segs:
-                    for w in getattr(seg, "words", None) or []:
-                        w_txt = _clean_whisper_token(w.word or "")
-                        if not w_txt:
-                            continue
-                        ws = round(float(w.start) + chunk.offset_sec, 3)
-                        we = round(float(w.end) + chunk.offset_sec, 3)
-                        c_words.append(
-                            _annotate_whisper_word(
-                                WordTiming(
-                                    start=ws,
-                                    end=we,
-                                    text=w_txt,
-                                    probability=float(getattr(w, "probability", 0.0))
-                                    if getattr(w, "probability", None) is not None
-                                    else None,
-                                    source="asr",
-                                    raw_start=ws,
-                                    raw_end=we,
-                                    is_estimated=False,
-                                ),
-                                engine_id=f"{self.engine_id}_en_validator",
-                                default_lang="en",
-                            )
+            for attempt in range(2):
+                all_words = []
+                try:
+                    for idx, chunk in enumerate(chunks):
+                        segs, _ = self._model.transcribe(
+                            str(chunk.path),
+                            language="en",
+                            beam_size=1,
+                            temperature=(0.0, 0.2),
+                            initial_prompt=None,
+                            word_timestamps=True,
+                            vad_filter=vad_filter,
+                            vad_parameters=vad_params,
+                            condition_on_previous_text=False,
                         )
-                if idx == 0:
-                    all_words.extend(c_words)
-                else:
-                    all_words = deduplicate_overlap_words(all_words, c_words, boundary_sec=chunk.core_start_sec)
+                        c_words: list[WordTiming] = []
+                        for seg in segs:
+                            for w in getattr(seg, "words", None) or []:
+                                w_txt = _clean_whisper_token(w.word or "")
+                                if not w_txt:
+                                    continue
+                                ws = round(float(w.start) + chunk.offset_sec, 3)
+                                we = round(float(w.end) + chunk.offset_sec, 3)
+                                c_words.append(
+                                    _annotate_whisper_word(
+                                        WordTiming(
+                                            start=ws,
+                                            end=we,
+                                            text=w_txt,
+                                            probability=float(getattr(w, "probability", 0.0))
+                                            if getattr(w, "probability", None) is not None
+                                            else None,
+                                            source="asr",
+                                            raw_start=ws,
+                                            raw_end=we,
+                                            is_estimated=False,
+                                        ),
+                                        engine_id=f"{self.engine_id}_en_validator",
+                                        default_lang="en",
+                                    )
+                                )
+                        if idx == 0:
+                            all_words.extend(c_words)
+                        else:
+                            all_words = deduplicate_overlap_words(all_words, c_words, boundary_sec=chunk.core_start_sec)
+                    break
+                except Exception as exc:
+                    if attempt == 0 and self._is_cuda_runtime_error(exc):
+                        self._fallback_to_cpu(exc)
+                        continue
+                    raise
         return all_words
 
     def info(self) -> dict[str, Any]:

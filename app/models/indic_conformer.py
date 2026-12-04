@@ -184,18 +184,30 @@ class IndicConformerEngine(ASREngine):
     engine_id = "indic_conformer"
     display_name = "AI4Bharat IndicConformer (ONNX)"
 
-    def __init__(self, *, device: str = "cuda", quantization: str | None = None) -> None:
+    def __init__(self, *, device: str = "cuda", quantization: str | None = None, cpu_threads: int = 0) -> None:
         self.requested_device = device
-        # On CUDA, fp32 (quantization=None) executes natively on CUDAExecutionProvider (int8 uses CPU ConvInteger ops).
-        self.quantization = None if (quantization is None and device == "cuda") else (quantization or "int8")
+        self.cpu_threads = cpu_threads
+        # Use FP32 (model.onnx + model.onnx_data) on both CUDA and CPU because OpenVoiceOS int8 ConvInteger(10) ops are unimplemented in ONNX Runtime 1.23.x.
+        self.quantization = quantization
         self._lock = threading.Lock()
         self._models: dict[str, Any] = {}
         self._active_providers: dict[str, list[str]] = {}
         self._provider: str = "CPUExecutionProvider"
+        self._precisions: dict[str, str] = {}
+        self._precision: str = "int8" if quantization == "int8" else "fp32"
 
     def _local_model_dir(self, language: str) -> Path:
         code = "mr" if language in ("marathi", "mr") else "hi"
-        return MODELS_DIR / f"indicconformer-{code}-onnx"
+        model_id = f"indicconformer-{code}-onnx"
+        try:
+            from app.services.model_manager import resolve_model_path
+
+            reg_path = resolve_model_path(model_id)
+            if reg_path is not None:
+                return reg_path
+        except Exception:
+            pass
+        return MODELS_DIR / model_id
 
     def is_loaded(self, language: str | None = None) -> bool:
         if language:
@@ -207,6 +219,7 @@ class IndicConformerEngine(ASREngine):
         with self._lock:
             self._models.clear()
             self._active_providers.clear()
+            self._precisions.clear()
 
     def load_for_language(self, language: str) -> tuple[Any, float]:
         repo = INDIC_CONFORMER_REPOS.get(language)
@@ -225,20 +238,26 @@ class IndicConformerEngine(ASREngine):
             avail = ort.get_available_providers()
             use_cuda = self.requested_device == "cuda" and "CUDAExecutionProvider" in avail
 
-            if use_cuda and self.quantization is None:
-                patterns = ["config.json", "vocab.txt", "model.onnx", "model.onnx_data"]
-            else:
-                patterns = ["config.json", "vocab.txt", "model.int8.onnx"]
-
-            if not (local_dir / "vocab.txt").exists() or not any((local_dir / f).exists() for f in ("model.onnx", "model.int8.onnx")):
-                snapshot_download(repo, local_dir=str(local_dir), allow_patterns=patterns)
+            patterns = ["config.json", "vocab.txt", "model.onnx", "model.onnx_data"]
+            has_fp32_ready = (local_dir / "vocab.txt").exists() and (local_dir / "model.onnx").exists() and (local_dir / "model.onnx_data").exists()
+            if not has_fp32_ready:
+                # Never overwrite a read-only HF cache directory cleanly unless downloading into MODELS_DIR
+                dl_dir = local_dir if not (local_dir / "model.int8.onnx").exists() or os.access(local_dir, os.W_OK) else (MODELS_DIR / f"indicconformer-{'mr' if language in ('marathi', 'mr') else 'hi'}-onnx")
+                snapshot_download(repo, local_dir=str(dl_dir), allow_patterns=patterns)
+                local_dir = dl_dir
 
             has_fp32 = (local_dir / "model.onnx").exists()
             has_int8 = (local_dir / "model.int8.onnx").exists()
-            use_fp32 = (use_cuda and has_fp32) or (not has_int8 and has_fp32)
+            req_dev = (self.requested_device or "cpu").lower()
+            use_ep = (
+                ("CoreMLExecutionProvider" if req_dev == "coreml" and "CoreMLExecutionProvider" in avail else None)
+                or ("DmlExecutionProvider" if req_dev == "dml" and "DmlExecutionProvider" in avail else None)
+                or ("OpenVINOExecutionProvider" if req_dev == "openvino" and "OpenVINOExecutionProvider" in avail else None)
+            )
+            use_fp32 = has_fp32 or (not has_int8)
             quant = None if use_fp32 else "int8"
             if use_cuda and use_fp32:
-                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                providers: list[str] = ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 provider_opts: list[dict[str, Any]] = [
                     {
                         "arena_extend_strategy": "kSameAsRequested",
@@ -247,6 +266,9 @@ class IndicConformerEngine(ASREngine):
                     },
                     {},
                 ]
+            elif use_ep and use_fp32:
+                providers = [use_ep, "CPUExecutionProvider"]
+                provider_opts = [{}, {}]
             else:
                 providers = ["CPUExecutionProvider"]
                 provider_opts = [{}]
@@ -255,21 +277,41 @@ class IndicConformerEngine(ASREngine):
             so.enable_mem_pattern = False
             so.enable_cpu_mem_arena = False
             if not (use_cuda and use_fp32):
-                so.intra_op_num_threads = min(6, max(1, (os.cpu_count() or 4) // 2))
+                so.intra_op_num_threads = self.cpu_threads if self.cpu_threads > 0 else min(6, max(1, (os.cpu_count() or 4) // 2))
 
-            adapter = onnx_asr.load_model(
-                "nemo-conformer-ctc",
-                path=str(local_dir),
-                quantization=quant,
-                sess_options=so,
-                providers=providers,
-                provider_options=provider_opts,
-                preprocessor_config={"providers": ["CPUExecutionProvider"]},
-                resampler_config={"providers": ["CPUExecutionProvider"]},
-            )
+            try:
+                adapter = onnx_asr.load_model(
+                    "nemo-conformer-ctc",
+                    path=str(local_dir),
+                    quantization=quant,
+                    sess_options=so,
+                    providers=providers,
+                    provider_options=provider_opts,
+                    preprocessor_config={"providers": ["CPUExecutionProvider"]},
+                    resampler_config={"providers": ["CPUExecutionProvider"]},
+                )
+            except Exception:
+                if providers != ["CPUExecutionProvider"]:
+                    # Clean CPU fallback when an unverified accelerator provider rejects Conformer CTC ops
+                    quant = None if has_fp32 else "int8"
+                    adapter = onnx_asr.load_model(
+                        "nemo-conformer-ctc",
+                        path=str(local_dir),
+                        quantization=quant,
+                        sess_options=so,
+                        providers=["CPUExecutionProvider"],
+                        provider_options=[{}],
+                        preprocessor_config={"providers": ["CPUExecutionProvider"]},
+                        resampler_config={"providers": ["CPUExecutionProvider"]},
+                    )
+                else:
+                    raise
             active = adapter.asr._model.get_providers()
+            prec = "int8" if quant == "int8" else "fp32"
             self._active_providers[repo] = active
             self._provider = active[0] if active else "CPUExecutionProvider"
+            self._precisions[repo] = prec
+            self._precision = prec
             self._models[repo] = adapter
             return adapter, time.perf_counter() - t0
 
@@ -371,11 +413,12 @@ class IndicConformerEngine(ASREngine):
         if self.requested_device == "cuda" and not is_cuda:
             limitations.append("WARNING: CUDAExecutionProvider fallback occurred; running on CPUExecutionProvider.")
 
+        loaded_prec = self._precisions.get(repo, self._precision)
         return TranscriptionResult(
             engine=self.engine_id,
-            model_name=f"{repo} ({'fp32' if is_cuda else 'int8'})",
+            model_name=f"{repo} ({loaded_prec})",
             device="cuda" if is_cuda else "cpu",
-            compute_type="fp32" if is_cuda else "int8",
+            compute_type=loaded_prec,
             language=lang_code,
             language_probability=1.0,
             duration=total_duration,
@@ -403,6 +446,6 @@ class IndicConformerEngine(ASREngine):
             "model_name": "ai4bharat/indicconformer-onnx (mr/hi)",
             "device": "cuda" if is_cuda else "cpu",
             "onnx_provider": self._provider,
-            "compute_type": "fp32" if is_cuda else "int8",
+            "compute_type": self._precision,
             "loaded": self.is_loaded(),
         }
